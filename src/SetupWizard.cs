@@ -77,12 +77,12 @@ namespace TVMode
             switch (step)
             {
                 case Step.CapturePc:
-                    Heading("Save your PC setup", "Arrange your desk screens and select your usual Windows sound output. Then save the setup you are using now.");
-                    Button("Capture PC setup", 344, 320, 152, CapturePc, true);
+                    Heading("Save your first setup", "Arrange your screens and choose a sound output in Windows. Capture this setup as " + Modes.Name(Mode.PC) + ".");
+                    Button("Capture setup", 344, 320, 152, CapturePc, true);
                     Button("Set up later", 24, 320, 112, Close);
                     break;
                 case Step.ChooseTv:
-                    Heading("Choose your TV screens", "Turn on the TV, then select the screens you want in TV mode. Identify numbers the screens that are already on.");
+                    Heading("Choose screens for " + Modes.Name(Mode.TV), "Connect and turn on your displays, then select the ones to use in this profile. Identify numbers the screens that are already on.");
                     var list = Place(this, new CheckList { Font = Sc.Body(), GlyphFont = Sc.Icons(16), RowHeight = Sc.S(32) },
                         24, 104, width - 48, 112);
                     list.SetRows(displays.Select((d, i) => new CheckList.Row
@@ -94,17 +94,17 @@ namespace TVMode
                     Button("Identify", 24, 224, 92, Identify);
                     Button("Refresh", 124, 224, 92, RefreshDisplays);
                     Button("Back", 24, 320, 88, BackToPc);
-                    Button("Test TV setup", 344, 320, 152, StartPreview, true);
+                    Button("Test setup", 344, 320, 152, StartPreview, true);
                     break;
                 case Step.Preview:
-                    Heading("Can you see this on the TV?", "Confirm to keep testing and choose the TV sound output. The previous display setup returns automatically if you let the timer run out.");
+                    Heading("Can you see this?", "Confirm to keep testing and choose a sound output for this profile. The previous display setup returns automatically if you let the timer run out.");
                     Button("Restore now", 24, 320, 114, () => ReturnToScreenSelection("Your previous display setup was restored."));
                     Button("I can see this", 344, 320, 152, ConfirmPreview, true);
                     break;
                 case Step.Finish:
-                    Heading("Choose TV sound and shortcuts", "Choose the output to use in TV mode. Finishing saves both profiles and returns you to your previous setup.");
-                    Caption(this, "TV sound output", 24, 104, width - 48);
-                    var audio = Place(this, new SoundPicker(Sc, "TV sound output"), 24, 128, width - 48, 32);
+                    Heading("Choose sound and shortcuts", "Choose the sound output for the second profile. Finishing saves both profiles and returns you to your previous setup.");
+                    Caption(this, Modes.Name(Mode.TV) + " sound output", 24, 104, width - 48);
+                    var audio = Place(this, new SoundPicker(Sc, Modes.Name(Mode.TV) + " sound output"), 24, 128, width - 48, 32);
                     audio.SetOutputs(outputs, tvAudio);
                     audio.SelectionChanged += delegate { tvAudio = audio.SelectedEntry.Id; };
                     Button("Test sound output", 24, 172, 148, TestSound);
@@ -161,7 +161,7 @@ namespace TVMode
                 SetNotice(null, false);
                 BuildUi();
             }
-            catch (Exception ex) { SetNotice("Couldn't capture the PC setup. " + ex.Message, true); }
+            catch (Exception ex) { SetNotice("Couldn't capture " + Modes.Name(Mode.PC) + ". " + ex.Message, true); }
         }
 
         List<ScreenRef> ScreensFor(SavedLayout layout)
@@ -249,7 +249,7 @@ namespace TVMode
             }
             catch (Exception ex)
             {
-                ReturnToScreenSelection("Couldn't test the TV setup. " + ex.Message, true);
+                ReturnToScreenSelection("Couldn't test " + Modes.Name(Mode.TV) + ". " + ex.Message, true);
             }
         }
 
@@ -294,7 +294,7 @@ namespace TVMode
             {
                 string error;
                 bool ok = AudioManager.SetDefault(tvAudio, 0, out error);
-                SetNotice(ok ? "TV sound selected. Play something to check it, then finish to restore your previous output." : error, !ok);
+                SetNotice(ok ? "Sound output selected. Play something to check it, then finish to restore your previous output." : error, !ok);
             }
             catch (Exception ex) { SetNotice(ex.Message, true); }
         }
@@ -371,6 +371,12 @@ namespace TVMode
             tv.AudioName = audio == null ? "" : audio.Name;
             var oldPc = Settings.Pc;
             var oldTv = Settings.Tv;
+            pc.CustomName = oldPc.CustomName;
+            tv.CustomName = oldTv.CustomName;
+            pc.HotkeyMods = oldPc.HotkeyMods;
+            pc.HotkeyKey = oldPc.HotkeyKey;
+            tv.HotkeyMods = oldTv.HotkeyMods;
+            tv.HotkeyKey = oldTv.HotkeyKey;
             bool oldPending = Settings.SetupPending;
             Settings.Pc = pc;
             Settings.Tv = tv;
@@ -384,7 +390,7 @@ namespace TVMode
                 SetNotice("Couldn't save the profiles. " + ex.Message, true);
                 return;
             }
-            ResultMessage = "PC and TV profiles saved.";
+            ResultMessage = "Both profiles saved.";
             if (createShortcuts)
             {
                 try
@@ -427,7 +433,12 @@ namespace TVMode
 
     static class DesktopShortcuts
     {
-        static readonly string[] names = { "PC-TV Switcher - PC mode", "PC-TV Switcher - TV mode", "PC-TV Switcher - TV mode without apps" };
+        static readonly string[] names =
+        {
+            Program.AppName + " - Profile 1",
+            Program.AppName + " - Profile 2",
+            Program.AppName + " - Profile 2 without apps"
+        };
         static readonly string[] arguments = { "pc", "tv", "tv-no-apps" };
 
         public static void Create(string desktop, string exe)

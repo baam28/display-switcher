@@ -1,4 +1,4 @@
-// PC–TV Switcher - switch between two display profiles ("PC" and "TV"). Each profile says which
+// Display Switcher - switch between two display profiles. Each profile says which
 // screens are on and, optionally, which sound output to use.
 // Uses the Windows CCD API (QueryDisplayConfig / SetDisplayConfig) and Core Audio.
 // Written for the C# 5 compiler that ships with Windows (.NET Framework 4.x csc.exe).
@@ -17,7 +17,7 @@ using Microsoft.Win32;
 
 [assembly: AssemblyTitle(TVMode.Program.AppName)]
 [assembly: AssemblyProduct(TVMode.Program.AppName)]
-[assembly: AssemblyDescription("Switch Windows displays and sound between PC and TV profiles.")]
+[assembly: AssemblyDescription("Switch between Windows display and sound profiles.")]
 
 namespace TVMode
 {
@@ -32,6 +32,7 @@ namespace TVMode
 
         public const uint SDC_TOPOLOGY_SUPPLIED = 0x10;
         public const uint SDC_USE_SUPPLIED_DISPLAY_CONFIG = 0x20;
+        public const uint SDC_VALIDATE = 0x40;
         public const uint SDC_APPLY = 0x80;
         public const uint SDC_SAVE_TO_DATABASE = 0x200;
         public const uint SDC_ALLOW_CHANGES = 0x400;
@@ -44,6 +45,7 @@ namespace TVMode
         public const int ERROR_INSUFFICIENT_BUFFER = 122;
 
         public const int DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME = 2;
+        public const int DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_PREFERRED_MODE = 3;
 
         [StructLayout(LayoutKind.Sequential)]
         public struct LUID
@@ -92,7 +94,7 @@ namespace TVMode
             public uint flags;
         }
 
-        // We never interpret mode data, so the 48-byte union is kept as opaque fields.
+        // The 48-byte union is stored intact for settings compatibility.
         [StructLayout(LayoutKind.Sequential)]
         public struct DISPLAYCONFIG_MODE_INFO
         {
@@ -100,6 +102,17 @@ namespace TVMode
             public uint id;
             public LUID adapterId;
             public ulong u0, u1, u2, u3, u4, u5;
+
+            public Rectangle SourceBounds
+            {
+                get { return new Rectangle((int)(u1 >> 32), (int)(uint)u2, (int)(uint)u0, (int)(u0 >> 32)); }
+            }
+
+            public void SetSourcePosition(Point position)
+            {
+                u1 = ((ulong)(uint)position.X << 32) | (uint)u1;
+                u2 = (u2 & 0xFFFFFFFF00000000UL) | (uint)position.Y;
+            }
         }
 
         [StructLayout(LayoutKind.Sequential)]
@@ -125,6 +138,17 @@ namespace TVMode
             [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 128)]
             public string monitorDevicePath;
         }
+
+        [StructLayout(LayoutKind.Sequential)]
+        public struct DISPLAYCONFIG_TARGET_PREFERRED_MODE
+        {
+            public DISPLAYCONFIG_DEVICE_INFO_HEADER header;
+            public uint width, height;
+            public ulong targetMode0, targetMode1, targetMode2, targetMode3, targetMode4, targetMode5;
+        }
+
+        [DllImport("user32.dll")]
+        public static extern int DisplayConfigGetDeviceInfo(ref DISPLAYCONFIG_TARGET_PREFERRED_MODE packet);
 
         [DllImport("user32.dll")]
         public static extern int GetDisplayConfigBufferSizes(uint flags, out uint numPathArrayElements, out uint numModeInfoArrayElements);
@@ -776,11 +800,11 @@ namespace TVMode
                     why = "Windows blocked the display change. This happens while the screen is locked, a UAC (admin) prompt is open, or in a Remote Desktop session.";
                     break;
                 case ERROR_GEN_FAILURE:
-                    why = "The graphics driver couldn't switch screens right now - often because the TV is still waking up. Try again in a few seconds.";
+                    why = "The graphics driver couldn't switch screens right now - often because a display is still waking up. Try again in a few seconds.";
                     break;
                 case ERROR_INVALID_PARAMETER:
                 case ERROR_BAD_CONFIGURATION:
-                    why = "Windows couldn't find a working setup for these screens. Check the TV is on the right input, then switch again or save the profile's layout again.";
+                    why = "Windows couldn't find a working setup for these screens. Check that your displays are on the right input, then switch again or save the profile's layout again.";
                     break;
                 case ERROR_NOT_SUPPORTED:
                     why = "The graphics driver doesn't support this screen combination.";
@@ -1034,12 +1058,23 @@ namespace TVMode
             return layout;
         }
 
-        /// <summary>
-        /// Restores a snapshot from <see cref="CaptureLayout"/>. Graphics adapter IDs change on every reboot,
-        /// so each saved screen is matched to its current hardware by its monitor ID first.
-        /// Returns false if the snapshot no longer fits the hardware (caller then falls back to <see cref="Apply"/>).
-        /// </summary>
-        public static bool ApplyLayout(SavedLayout layout, bool save = true)
+        public static Size PreferredSize(DisplayTarget display)
+        {
+            var mode = new Native.DISPLAYCONFIG_TARGET_PREFERRED_MODE
+            {
+                header = new Native.DISPLAYCONFIG_DEVICE_INFO_HEADER
+                {
+                    type = Native.DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_PREFERRED_MODE,
+                    size = (uint)Marshal.SizeOf(typeof(Native.DISPLAYCONFIG_TARGET_PREFERRED_MODE)),
+                    adapterId = display.AdapterId, id = display.TargetId
+                }
+            };
+            return Native.DisplayConfigGetDeviceInfo(ref mode) == Native.ERROR_SUCCESS
+                ? new Size((int)mode.width, (int)mode.height) : Size.Empty;
+        }
+
+        /// <summary>Map saved display paths to current adapters, optionally requiring the exact source positions.</summary>
+        public static bool ApplyLayout(SavedLayout layout, bool save = true, bool exact = false)
         {
             Native.DISPLAYCONFIG_PATH_INFO[] all;
             Native.DISPLAYCONFIG_MODE_INFO[] current;
@@ -1082,9 +1117,12 @@ namespace TVMode
                 modes[i].adapterId = mapped;
             }
 
-            int err = Native.SetDisplayConfig((uint)paths.Length, paths, (uint)modes.Length, modes,
-                Native.SDC_APPLY | Native.SDC_USE_SUPPLIED_DISPLAY_CONFIG | Native.SDC_ALLOW_CHANGES
-                | (save ? Native.SDC_SAVE_TO_DATABASE : 0));
+            uint flags = Native.SDC_USE_SUPPLIED_DISPLAY_CONFIG | (exact ? 0 : Native.SDC_ALLOW_CHANGES);
+            int err = exact ? Native.SetDisplayConfig((uint)paths.Length, paths, (uint)modes.Length, modes,
+                Native.SDC_VALIDATE | flags) : Native.ERROR_SUCCESS;
+            if (err == Native.ERROR_SUCCESS)
+                err = Native.SetDisplayConfig((uint)paths.Length, paths, (uint)modes.Length, modes,
+                    Native.SDC_APPLY | flags | (save ? Native.SDC_SAVE_TO_DATABASE : 0));
             if (err != Native.ERROR_SUCCESS)
                 SwitchLog.Write("Saved layout [" + layout.Summary + "] refused with error " + err + "; falling back to a normal switch.");
             return err == Native.ERROR_SUCCESS;
@@ -1092,7 +1130,8 @@ namespace TVMode
     }
 
     // ------------------------------------------------------------------ Profiles & settings
-    enum Mode { PC, TV, Unknown }
+    // Values above 2 identify additional numbered display profiles.
+    enum Mode { Unknown = 0, PC = 1, TV = 2 }
 
     class ScreenRef
     {
@@ -1108,6 +1147,44 @@ namespace TVMode
         public string Summary = "";
 
         public HashSet<string> Keys { get { return new HashSet<string>(PathKeys); } }
+        public bool HasIndependentSources
+        {
+            get { return Paths.Select(path => path.sourceInfo.modeInfoIdx).Distinct().Count() == Paths.Count; }
+        }
+
+        public Dictionary<string, Rectangle> ScreenBounds()
+        {
+            var bounds = new Dictionary<string, Rectangle>();
+            for (int i = 0; i < Paths.Count; i++)
+            {
+                uint index = Paths[i].sourceInfo.modeInfoIdx;
+                if (index < Modes.Count && Modes[(int)index].infoType == Native.DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE)
+                {
+                    Rectangle source = Modes[(int)index].SourceBounds;
+                    if (source.Width > 0 && source.Height > 0) bounds[PathKeys[i]] = source;
+                }
+            }
+            return bounds;
+        }
+
+        public SavedLayout WithPositions(Dictionary<string, Rectangle> positions)
+        {
+            if (!HasIndependentSources) return null;
+            var original = ScreenBounds();
+            var applied = DisplayArrangement.Fit(positions, original);
+            if (applied == null) return null;
+            var copy = new SavedLayout { Paths = Paths, PathKeys = PathKeys, Modes = Modes.ToList(), Summary = Summary };
+            for (int i = 0; i < Paths.Count; i++)
+            {
+                uint index = Paths[i].sourceInfo.modeInfoIdx;
+                Rectangle bounds;
+                if (index >= Modes.Count || !applied.TryGetValue(PathKeys[i], out bounds)) return null;
+                var mode = copy.Modes[(int)index];
+                mode.SetSourcePosition(bounds.Location);
+                copy.Modes[(int)index] = mode;
+            }
+            return copy;
+        }
 
         public string CompactSummary
         {
@@ -1148,21 +1225,28 @@ namespace TVMode
 
     class Profile
     {
+        public string CustomName = "";
         public List<ScreenRef> Screens = new List<ScreenRef>();
         public string AudioId = "";   // "" = don't change the sound output
         public string AudioName = "";
         public SavedLayout Layout;    // null = let Windows remember the layout
+        public Dictionary<string, Rectangle> Positions = new Dictionary<string, Rectangle>();
+        public uint HotkeyMods;
+        public uint HotkeyKey;        // 0 = no direct shortcut
 
         public HashSet<string> Keys { get { return new HashSet<string>(Screens.Select(s => s.Key)); } }
     }
 
     static class Settings
     {
+        public const int MaxProfileNameLength = 40;
+        static readonly Mutex writeGate = new Mutex(false, "TVMode_SettingsWrite_7b3f");
         public static string Dir { get { return Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "TVMode"); } }
         static string FilePath { get { return Path.Combine(Dir, "settings.ini"); } }
 
         public static Profile Pc = new Profile();
         public static Profile Tv = new Profile();
+        static readonly SortedDictionary<Mode, Profile> additionalProfiles = new SortedDictionary<Mode, Profile>();
         public static uint HotkeyMods = Native.MOD_CONTROL | Native.MOD_ALT;
         public static uint HotkeyKey = (uint)Keys.T;
         public static bool LaptopRefreshFollowsPower = true;
@@ -1173,12 +1257,165 @@ namespace TVMode
 
         static string Clean(string s) { return (s ?? "").Replace('\t', ' ').Replace('\r', ' ').Replace('\n', ' ').Trim(); }
 
-        public static Profile For(Mode m) { return m == Mode.TV ? Tv : Pc; }
+        public static IEnumerable<Mode> ProfileModes
+        {
+            get
+            {
+                yield return Mode.PC;
+                yield return Mode.TV;
+                foreach (var mode in additionalProfiles.Keys) yield return mode;
+            }
+        }
+
+        public static bool HasAdditionalProfiles { get { return additionalProfiles.Count > 0; } }
+
+        public static Profile FindProfile(Mode mode)
+        {
+            if (mode == Mode.PC) return Pc;
+            if (mode == Mode.TV) return Tv;
+            Profile profile;
+            return additionalProfiles.TryGetValue(mode, out profile) ? profile : null;
+        }
+
+        public static Profile For(Mode mode)
+        {
+            var profile = FindProfile(mode);
+            if (profile == null) throw new InvalidOperationException(Modes.DefaultName(mode) + " does not exist.");
+            return profile;
+        }
+
+        public static void RenameProfile(Mode mode, string value)
+        {
+            var profile = For(mode);
+            string name = Clean(value);
+            if (name.Length > MaxProfileNameLength || name.Any(char.IsControl))
+                throw new ArgumentException("Enter a name of up to " + MaxProfileNameLength + " characters.");
+            if (profile.CustomName == name) return;
+            string previous = profile.CustomName;
+            profile.CustomName = name;
+            try { Save(); }
+            catch
+            {
+                profile.CustomName = previous;
+                throw;
+            }
+        }
+
+        static string ReadProfileName(string value)
+        {
+            string name = Clean(value);
+            return name.Length <= MaxProfileNameLength && !name.Any(char.IsControl) ? name : "";
+        }
+
+        public static Mode AddProfile()
+        {
+            int number = 3;
+            foreach (var existing in additionalProfiles.Keys)
+            {
+                if ((int)existing != number) break;
+                number = checked(number + 1);
+            }
+            var mode = (Mode)number;
+            additionalProfiles.Add(mode, new Profile());
+            try { Save(); }
+            catch
+            {
+                additionalProfiles.Remove(mode);
+                throw;
+            }
+            return mode;
+        }
+
+        public static void DeleteProfile(Mode mode)
+        {
+            Profile profile;
+            if (!additionalProfiles.TryGetValue(mode, out profile))
+                throw new InvalidOperationException("Only additional profiles can be deleted.");
+            Mode previous = LastMode;
+            additionalProfiles.Remove(mode);
+            if (LastMode == mode) LastMode = Mode.Unknown;
+            try { Save(); }
+            catch
+            {
+                additionalProfiles.Add(mode, profile);
+                LastMode = previous;
+                throw;
+            }
+        }
+
+        static bool ReadAdditionalProfile(string key, string value)
+        {
+            if (!key.StartsWith("Profile", StringComparison.Ordinal)) return false;
+            int dot = key.IndexOf('.');
+            int number;
+            if (dot <= 7 || !int.TryParse(key.Substring(7, dot - 7), out number) || number <= 2) return false;
+            string field = key.Substring(dot + 1);
+            if (field != "Exists" && field != "Name" && field != "Screen" && field != "Position" && field != "AudioId" && field != "AudioName"
+                && field != "LayoutPath" && field != "LayoutMode" && field != "LayoutSummary"
+                && field != "HotkeyMods" && field != "HotkeyKey")
+                return false;
+            var mode = (Mode)number;
+            Profile profile;
+            if (!additionalProfiles.TryGetValue(mode, out profile))
+            {
+                profile = new Profile();
+                additionalProfiles.Add(mode, profile);
+            }
+            switch (field)
+            {
+                case "Name": profile.CustomName = ReadProfileName(value); break;
+                case "Screen": profile.Screens.Add(ParseScreen(value)); break;
+                case "Position": ReadPosition(profile, value); break;
+                case "AudioId": profile.AudioId = value.Trim(); break;
+                case "AudioName": profile.AudioName = value.Trim(); break;
+                case "HotkeyMods": uint.TryParse(value, out profile.HotkeyMods); break;
+                case "HotkeyKey": uint.TryParse(value, out profile.HotkeyKey); break;
+                case "LayoutPath":
+                case "LayoutMode":
+                case "LayoutSummary": ReadLayoutLine(profile, field.Substring(6), value); break;
+            }
+            return true;
+        }
+
+        static Mode ParseLastMode(string value)
+        {
+            value = value.Trim();
+            if (value == "PC") return Mode.PC;
+            if (value == "TV") return Mode.TV;
+            int number;
+            return int.TryParse(value, out number) && number > 2 ? (Mode)number : Mode.Unknown;
+        }
 
         static ScreenRef ParseScreen(string v)
         {
             int t = v.IndexOf('\t');
             return t < 0 ? new ScreenRef { Key = v, Name = v } : new ScreenRef { Key = v.Substring(0, t), Name = v.Substring(t + 1) };
+        }
+
+        static void ReadPosition(Profile profile, string value)
+        {
+            var fields = value.Split('\t');
+            int x, y, width, height;
+            if (fields.Length != 5 || fields[0].Length == 0 || !int.TryParse(fields[1], out x) || !int.TryParse(fields[2], out y)
+                || !int.TryParse(fields[3], out width) || !int.TryParse(fields[4], out height)) return;
+            if (x < -1000000 || x > 1000000 || y < -1000000 || y > 1000000 || width <= 0 || width > 32768 || height <= 0 || height > 32768) return;
+            profile.Positions[fields[0]] = new Rectangle(x, y, width, height);
+        }
+
+        static void WritePositions(List<string> lines, string prefix, Profile profile)
+        {
+            foreach (var screen in profile.Positions)
+            {
+                Rectangle bounds = screen.Value;
+                lines.Add(prefix + "Position=" + screen.Key + "\t" + bounds.X + "\t" + bounds.Y + "\t" + bounds.Width + "\t" + bounds.Height);
+            }
+        }
+
+        static void WriteProfileHotkey(List<string> lines, string prefix, Profile profile)
+        {
+            if (profile.HotkeyKey == 0) return;
+            lines.Add(prefix + "HotkeyMods=" + profile.HotkeyMods);
+            lines.Add(prefix + "HotkeyKey=" + profile.HotkeyKey);
         }
 
         /// <summary>Loads settings; on first run (or from the old single-TV format) fills sensible profiles.</summary>
@@ -1225,9 +1462,11 @@ namespace TVMode
             string legacyTvKey = null, legacyTvName = null;
             try
             {
-                if (File.Exists(FilePath))
+                if (!firstRun)
                 {
-                    foreach (var line in File.ReadAllLines(FilePath))
+                    string[] settingsLines = null;
+                    WriteLocked(() => settingsLines = File.ReadAllLines(FilePath));
+                    foreach (var line in settingsLines)
                     {
                         int i = line.IndexOf('=');
                         if (i <= 0) continue;
@@ -1235,16 +1474,25 @@ namespace TVMode
                         uint u;
                         if (k.StartsWith("PcLayout")) { ReadLayoutLine(Pc, k.Substring(8), v); continue; }
                         if (k.StartsWith("TvLayout")) { ReadLayoutLine(Tv, k.Substring(8), v); continue; }
+                        if (ReadAdditionalProfile(k, v)) continue;
                         switch (k)
                         {
                             case "PcScreen": Pc.Screens.Add(ParseScreen(v)); hasProfiles = true; break;
                             case "TvScreen": Tv.Screens.Add(ParseScreen(v)); hasProfiles = true; break;
+                            case "PcPosition": ReadPosition(Pc, v); break;
+                            case "TvPosition": ReadPosition(Tv, v); break;
                             case "Profiles": hasProfiles = true; break;
+                            case "PcProfileName": Pc.CustomName = ReadProfileName(v); break;
+                            case "TvProfileName": Tv.CustomName = ReadProfileName(v); break;
                             case "SetupPending": SetupPending = v.Trim() == "1"; break;
                             case "PcAudioId": Pc.AudioId = v.Trim(); break;
                             case "PcAudioName": Pc.AudioName = v.Trim(); break;
                             case "TvAudioId": Tv.AudioId = v.Trim(); break;
                             case "TvAudioName": Tv.AudioName = v.Trim(); break;
+                            case "PcHotkeyMods": uint.TryParse(v, out Pc.HotkeyMods); break;
+                            case "PcHotkeyKey": uint.TryParse(v, out Pc.HotkeyKey); break;
+                            case "TvHotkeyMods": uint.TryParse(v, out Tv.HotkeyMods); break;
+                            case "TvHotkeyKey": uint.TryParse(v, out Tv.HotkeyKey); break;
                             case "HotkeyMods": if (uint.TryParse(v, out u)) HotkeyMods = u; break;
                             case "HotkeyKey": if (uint.TryParse(v, out u) && u != 0) HotkeyKey = u; break;
                             case "LaptopRefreshFollowsPower": LaptopRefreshFollowsPower = v.Trim() != "0"; break;
@@ -1252,7 +1500,7 @@ namespace TVMode
                             case "TvAppPath": TvAppPath = v.Trim(); break;
                             case "TvAppArgs": TvAppArgs = v.Trim(); break;
                             case "TvAppName": TvAppName = v.Trim(); break;
-                            case "LastMode": LastMode = v.Trim() == "TV" ? Mode.TV : v.Trim() == "PC" ? Mode.PC : Mode.Unknown; break;
+                            case "LastMode": LastMode = ParseLastMode(v); break;
                             case "TvAppClose": TvAppClose = v.Trim() != "0"; break;
                             case "TvApps": hasAppList = true; break;
                             case "TvApp":
@@ -1277,6 +1525,7 @@ namespace TVMode
                 }
             }
             catch { }
+            if (!ProfileModes.Contains(LastMode)) LastMode = Mode.Unknown;
 
             // Older versions had a single TV app.
             if (!hasAppList && !string.IsNullOrEmpty(TvAppPath))
@@ -1306,6 +1555,8 @@ namespace TVMode
             lines.Add("SetupPending=" + (SetupPending ? "1" : "0"));
             foreach (var s in Pc.Screens) lines.Add("PcScreen=" + s.Key + "\t" + s.Name);
             foreach (var s in Tv.Screens) lines.Add("TvScreen=" + s.Key + "\t" + s.Name);
+            if (Pc.CustomName.Length > 0) lines.Add("PcProfileName=" + Pc.CustomName);
+            if (Tv.CustomName.Length > 0) lines.Add("TvProfileName=" + Tv.CustomName);
             lines.Add("PcAudioId=" + Pc.AudioId);
             lines.Add("PcAudioName=" + Pc.AudioName);
             lines.Add("TvAudioId=" + Tv.AudioId);
@@ -1314,7 +1565,7 @@ namespace TVMode
             lines.Add("HotkeyKey=" + HotkeyKey);
             lines.Add("LaptopRefreshFollowsPower=" + (LaptopRefreshFollowsPower ? "1" : "0"));
             lines.Add("ConfirmTvSwitch=" + (ConfirmTvSwitch ? "1" : "0"));
-            lines.Add("LastMode=" + (LastMode == Mode.TV ? "TV" : LastMode == Mode.PC ? "PC" : ""));
+            lines.Add(LastModeLine());
             lines.Add("TvApps=1"); // marks the list format, so an empty list stays empty
             foreach (var a in TvApps)
                 lines.Add("TvApp=" + Clean(a.Name) + "\t" + Clean(a.Path) + "\t" + Clean(a.Args) + "\t" + (a.CloseOnPc ? "1" : "0")
@@ -1322,21 +1573,79 @@ namespace TVMode
                     + "\t" + (a.OpenInTv ? "1" : "0"));
             WriteLayout(lines, "Pc", Pc);
             WriteLayout(lines, "Tv", Tv);
-            File.WriteAllLines(FilePath, lines);
+            WritePositions(lines, "Pc", Pc);
+            WritePositions(lines, "Tv", Tv);
+            WriteProfileHotkey(lines, "Pc", Pc);
+            WriteProfileHotkey(lines, "Tv", Tv);
+            foreach (var entry in additionalProfiles)
+            {
+                string prefix = "Profile" + (int)entry.Key + ".";
+                lines.Add(prefix + "Exists=1");
+                if (entry.Value.CustomName.Length > 0) lines.Add(prefix + "Name=" + entry.Value.CustomName);
+                foreach (var screen in entry.Value.Screens)
+                    lines.Add(prefix + "Screen=" + screen.Key + "\t" + screen.Name);
+                lines.Add(prefix + "AudioId=" + entry.Value.AudioId);
+                lines.Add(prefix + "AudioName=" + entry.Value.AudioName);
+                WriteProfileHotkey(lines, prefix, entry.Value);
+                WriteLayout(lines, prefix, entry.Value);
+                WritePositions(lines, prefix, entry.Value);
+            }
+            WriteLocked(() => WriteSettings(lines));
+        }
+
+        // A standalone switch may be running while the window edits a profile.
+        public static void SaveLastMode()
+        {
+            WriteLocked(delegate
+            {
+                if (!File.Exists(FilePath)) { Save(); return; }
+                var lines = File.ReadAllLines(FilePath).Where(line => !line.StartsWith("LastMode=", StringComparison.Ordinal)).ToList();
+                lines.Add(LastModeLine());
+                WriteSettings(lines);
+            });
+        }
+
+        static void WriteLocked(Action write)
+        {
+            try { writeGate.WaitOne(); }
+            catch (AbandonedMutexException) { }
+            try { write(); }
+            finally { writeGate.ReleaseMutex(); }
+        }
+
+        static string LastModeLine()
+        {
+            return "LastMode=" + (LastMode == Mode.TV ? "TV" : LastMode == Mode.PC ? "PC"
+                : LastMode == Mode.Unknown ? "" : ((int)LastMode).ToString());
+        }
+
+        static void WriteSettings(IEnumerable<string> lines)
+        {
+            string draft = Path.Combine(Dir, Guid.NewGuid().ToString("N") + ".tmp");
+            try
+            {
+                File.WriteAllLines(draft, lines);
+                if (File.Exists(FilePath)) File.Replace(draft, FilePath, null);
+                else File.Move(draft, FilePath);
+            }
+            finally { if (File.Exists(draft)) File.Delete(draft); }
         }
 
         public static string HotkeyText
         {
-            get
-            {
-                var parts = new List<string>();
-                if ((HotkeyMods & Native.MOD_CONTROL) != 0) parts.Add("Ctrl");
-                if ((HotkeyMods & Native.MOD_ALT) != 0) parts.Add("Alt");
-                if ((HotkeyMods & Native.MOD_SHIFT) != 0) parts.Add("Shift");
-                if ((HotkeyMods & Native.MOD_WIN) != 0) parts.Add("Win");
-                parts.Add(new KeysConverter().ConvertToString((Keys)HotkeyKey));
-                return string.Join(" + ", parts);
-            }
+            get { return FormatHotkey(HotkeyMods, HotkeyKey); }
+        }
+
+        public static string FormatHotkey(uint mods, uint key)
+        {
+            if (key == 0) return "";
+            var parts = new List<string>();
+            if ((mods & Native.MOD_CONTROL) != 0) parts.Add("Ctrl");
+            if ((mods & Native.MOD_ALT) != 0) parts.Add("Alt");
+            if ((mods & Native.MOD_SHIFT) != 0) parts.Add("Shift");
+            if ((mods & Native.MOD_WIN) != 0) parts.Add("Win");
+            parts.Add(new KeysConverter().ConvertToString((Keys)key));
+            return string.Join(" + ", parts);
         }
 
         const string RunKey = @"Software\Microsoft\Windows\CurrentVersion\Run";
@@ -1361,7 +1670,13 @@ namespace TVMode
 
     static class Modes
     {
-        public static string Name(Mode m) { return m == Mode.TV ? "TV" : "PC"; }
+        public static string DefaultName(Mode mode) { return "Profile " + (int)mode; }
+
+        public static string Name(Mode mode)
+        {
+            var profile = Settings.FindProfile(mode);
+            return profile != null && profile.CustomName.Length != 0 ? profile.CustomName : DefaultName(mode);
+        }
 
         /// <summary>
         /// Turns on the profile's screens that are connected and turns everything else off.
@@ -1369,9 +1684,10 @@ namespace TVMode
         /// </summary>
         public static bool Switch(Mode mode, out string refreshNote)
         {
-            bool usedLayout = SwitchScreens(mode);
+            string arrangementNote;
+            bool usedLayout = SwitchScreens(mode, out arrangementNote);
             Settings.LastMode = mode;
-            try { Settings.Save(); } catch { }
+            try { Settings.SaveLastMode(); } catch { }
             refreshNote = null;
             // A saved layout (or Windows) may have put back a refresh rate that doesn't match the power source.
             if (Settings.LaptopRefreshFollowsPower)
@@ -1379,58 +1695,86 @@ namespace TVMode
                 try { refreshNote = DisplayManager.ApplyLaptopRefreshForPower(); }
                 catch (Exception ex) { refreshNote = "Laptop refresh rate not changed: " + ex.Message; }
             }
+            if (arrangementNote != null) refreshNote = refreshNote == null ? arrangementNote : arrangementNote + ". " + refreshNote;
             return usedLayout;
         }
 
-        static bool SwitchScreens(Mode mode)
+        static bool SwitchScreens(Mode mode, out string arrangementNote)
         {
+            arrangementNote = null;
             var profile = Settings.For(mode);
             var keys = profile.Keys;
             if (keys.Count == 0)
-                throw new Exception("The " + Name(mode) + " profile has no screens yet. Tick at least one screen in it.");
+                throw new Exception(Name(mode) + " has no screens yet. Tick at least one screen in it.");
 
             var displays = DisplayManager.GetDisplays();
             var connected = new HashSet<string>(displays.Where(d => keys.Contains(d.Key)).Select(d => d.Key));
             if (connected.Count == 0)
-                throw new Exception("None of the screens in the " + Name(mode) + " profile are connected"
-                    + (mode == Mode.TV ? " - is the TV plugged in and turned on?" : "."));
+                throw new Exception("None of the screens in " + Name(mode) + " are connected. Check that they are plugged in and turned on.");
 
-            if (profile.Layout != null && profile.Layout.Keys.SetEquals(connected))
+            bool arranged = profile.Positions.Count > 1 && keys.SetEquals(profile.Positions.Keys);
+            bool canArrange = arranged && connected.SetEquals(keys);
+            bool usedLayout = false;
+            if (profile.Layout != null && profile.Layout.Keys.SetEquals(connected)
+                && (!canArrange || profile.Layout.HasIndependentSources))
             {
-                try { if (DisplayManager.ApplyLayout(profile.Layout)) return true; }
+                if (canArrange && TryApplyPositions(profile.Layout, profile.Positions)) return true;
+                try { usedLayout = DisplayManager.ApplyLayout(profile.Layout); }
                 catch { }
             }
-            DisplayManager.Apply(d => keys.Contains(d.Key));
-            return false;
+            if (!usedLayout) DisplayManager.Apply(d => keys.Contains(d.Key));
+
+            if (canArrange)
+            {
+                try
+                {
+                    if (TryApplyPositions(DisplayManager.CaptureLayout(), profile.Positions)) return usedLayout;
+                }
+                catch { }
+                arrangementNote = "Windows couldn't apply the saved screen positions";
+            }
+            else if (arranged) arrangementNote = "Screen positions skipped because a screen is disconnected";
+            return usedLayout;
+        }
+
+        static bool TryApplyPositions(SavedLayout layout, Dictionary<string, Rectangle> positions)
+        {
+            try
+            {
+                var arranged = layout.WithPositions(positions);
+                return arranged != null && DisplayManager.ApplyLayout(arranged, true, true);
+            }
+            catch { return false; }
         }
 
         /// <summary>Which profile matches the screens that are on right now.</summary>
-        public static Mode Current()
-        {
-            return Current(DisplayManager.GetDisplays());
-        }
-
-        /// <summary>Same as <see cref="Current()"/>, reusing a display list the caller already has.</summary>
         public static Mode Current(List<DisplayTarget> displays)
         {
             var on = new HashSet<string>(displays.Where(d => d.Active).Select(d => d.Key));
             var matches = new List<Mode>();
-            foreach (var m in new[] { Mode.TV, Mode.PC })
+            foreach (var m in Settings.ProfileModes)
             {
                 var keys = Settings.For(m).Keys;
                 var expected = new HashSet<string>(displays.Where(d => keys.Contains(d.Key)).Select(d => d.Key));
                 if (expected.Count > 0 && expected.SetEquals(on)) matches.Add(m);
             }
             if (matches.Count == 0) return Mode.Unknown;
-            // Both profiles use the same screens right now (e.g. the TV is unplugged): trust the last switch.
-            if (matches.Count == 2 && (Settings.LastMode == Mode.PC || Settings.LastMode == Mode.TV)) return Settings.LastMode;
+            if (matches.Contains(Settings.LastMode)) return Settings.LastMode;
+            if (matches.Contains(Mode.TV)) return Mode.TV; // Preserve the original tie-break for the default profiles.
             return matches[0];
         }
 
-        /// <summary>TV mode goes to PC mode; anything else goes to TV mode.</summary>
-        public static Mode Opposite()
+        public static Mode Next(List<DisplayTarget> displays)
         {
-            return Current() == Mode.TV ? Mode.PC : Mode.TV;
+            Mode current = Current(displays);
+            if (!Settings.HasAdditionalProfiles) return current == Mode.TV ? Mode.PC : Mode.TV;
+
+            var connected = new HashSet<string>(displays.Select(d => d.Key));
+            var available = Settings.ProfileModes.Where(mode => Settings.For(mode).Keys.Overlaps(connected)).ToList();
+            Mode next = available.FirstOrDefault(mode => (int)mode > (int)(current == Mode.Unknown ? Mode.PC : current));
+            if (next != Mode.Unknown) return next;
+            if (available.Count > 0) return available[0];
+            throw new InvalidOperationException("No profile has a connected screen.");
         }
     }
 
@@ -1509,7 +1853,7 @@ namespace TVMode
 
         static bool IsShellPath(string path) { return path.StartsWith("shell:", StringComparison.OrdinalIgnoreCase); }
 
-        /// <summary>True if TV Mode can close this app again later (apps, shortcuts to apps, Steam).</summary>
+        /// <summary>True if Display Switcher can close this app again later (apps, shortcuts to apps, Steam).</summary>
         public static bool CanClose(string path)
         {
             return !string.IsNullOrEmpty(path) && (IsSteamLink(path) || ProcessNameFor(path) != null);
@@ -1715,7 +2059,7 @@ namespace TVMode
         }
 
         // Steam links are handed to Steam itself, so there is no process of ours to watch. Instead remember whether
-        // Steam was already running, and on the way back: leave Big Picture, and quit Steam only if TV Mode started it.
+        // Steam was already running, and on the way back: leave Big Picture, and quit Steam only if Display Switcher started it.
         static string LaunchSteam(TvApp app, out bool error)
         {
             error = false;
@@ -1861,9 +2205,9 @@ namespace TVMode
                 if (primaryReady && audioReady) return null;
                 if (timer.ElapsedMilliseconds >= 12000)
                 {
-                    string reason = !primaryReady && !audioReady ? "the TV display and sound weren't ready"
-                        : !primaryReady ? "no TV profile screen became the main display"
-                        : "the TV sound output didn't become the Windows default";
+                    string reason = !primaryReady && !audioReady ? "the profile display and sound weren't ready"
+                        : !primaryReady ? "no screen in the profile became the main display"
+                        : "the profile sound output didn't become the Windows default";
                     return "Skipped " + NameOf(app) + " because " + reason;
                 }
                 Thread.Sleep(250);
@@ -1875,7 +2219,7 @@ namespace TVMode
     // ------------------------------------------------------------------ Entry point
     static class Program
     {
-        public const string AppName = "PC–TV Switcher";
+        public const string AppName = "Display Switcher";
 
         /// <summary>Sent by a second launch so the running copy brings its window to the front.</summary>
         public static readonly int ShowWindowMessage = Native.RegisterWindowMessage("TVMode_ShowWindow_7b3f");
@@ -1885,19 +2229,45 @@ namespace TVMode
 
         static readonly string[] switchCommands = { "", "pc", "tv", "tv-no-apps", "toggle" };
 
-        /// <summary>1-4 for a switch command, 0 for anything else.</summary>
-        public static int CommandCode(string cmd) { int i = Array.IndexOf(switchCommands, cmd); return i < 0 ? 0 : i; }
+        /// <summary>Use the established short codes for legacy commands and negative IDs for additional profiles.</summary>
+        public static int CommandCode(string cmd)
+        {
+            switch (cmd)
+            {
+                case "profile1": return 1;
+                case "profile2": return 2;
+                case "profile2-no-apps": return 3;
+            }
+            int code = Array.IndexOf(switchCommands, cmd);
+            if (code > 0) return code;
+            int number;
+            if (cmd != null && cmd.StartsWith("profile", StringComparison.Ordinal)
+                && int.TryParse(cmd.Substring(7), out number) && number > 2)
+                return -number;
+            return 0;
+        }
 
-        public static string CommandName(int code) { return code > 0 && code < switchCommands.Length ? switchCommands[code] : null; }
+        public static string CommandName(int code)
+        {
+            if (code < -2 && code != int.MinValue) return "profile" + -code;
+            return code > 0 && code < switchCommands.Length ? switchCommands[code] : null;
+        }
+
+        public static Mode ResolveSwitch(int code)
+        {
+            if (code < -2 && code != int.MinValue) return (Mode)(-code);
+            if (code == 1) return Mode.PC;
+            if (code == 2 || code == 3) return Mode.TV;
+            if (code == 4) return Modes.Next(DisplayManager.GetDisplays());
+            throw new ArgumentException("Unknown profile command.");
+        }
 
         [STAThread]
         static int Main(string[] args)
         {
-            Settings.Load();
             string cmd = args.Length > 0 ? args[0].Trim().TrimStart('-', '/').ToLowerInvariant() : "";
-
-            // Command-line use: TVMode.exe pc | tv | tv-no-apps | toggle | list
-            bool isSwitch = CommandCode(cmd) != 0;
+            int code = CommandCode(cmd);
+            bool isSwitch = code != 0;
             bool hasConsole = (isSwitch || cmd == "list") && Native.AttachConsole(-1);
 
             // From a terminal or script: switch right here and print what happened.
@@ -1909,6 +2279,7 @@ namespace TVMode
                 {
                     if (cmd == "list")
                     {
+                        Settings.Load();
                         Console.WriteLine("Displays:");
                         foreach (var d in DisplayManager.GetDisplays())
                             Console.WriteLine("  " + (d.Active ? "[on]  " : "[off] ") + d.DisplayName);
@@ -1916,23 +2287,31 @@ namespace TVMode
                         Console.WriteLine("Sound outputs:");
                         foreach (var a in AudioManager.GetOutputs())
                             Console.WriteLine("  " + (a.Id == def ? "[default] " : a.Active ? "[ready]   " : "[unplugged] ") + a.Name);
-                        foreach (var m in new[] { Mode.PC, Mode.TV })
+                        foreach (var m in Settings.ProfileModes)
                         {
                             var p = Settings.For(m);
-                            Console.WriteLine(Modes.Name(m) + " profile:");
+                            string label = Modes.Name(m);
+                            string number = Modes.DefaultName(m);
+                            Console.WriteLine(label + (label == number ? "" : " (" + number + ")") + ":");
                             Console.WriteLine("  Screens: " + (p.Screens.Count == 0 ? "(none)" : string.Join(", ", p.Screens.Select(s => s.Name))));
                             Console.WriteLine("  Sound:   " + (p.AudioId == "" ? "don't change" : p.AudioName));
                             Console.WriteLine("  Layout:  " + (p.Layout == null ? "Windows remembers it" : p.Layout.Summary));
+                            if (p.Positions.Count > 1 && p.Keys.SetEquals(p.Positions.Keys))
+                                Console.WriteLine("  Screen positions: custom");
                         }
-                        Console.WriteLine("TV apps:" + (Settings.TvApps.Count == 0 ? " (none)" : ""));
+                        Console.WriteLine("Apps for " + Modes.Name(Mode.TV) + ":" + (Settings.TvApps.Count == 0 ? " (none)" : ""));
                         foreach (var a in Settings.TvApps)
-                            Console.WriteLine("  " + AppLauncher.NameOf(a) + (a.OpenInTv ? "" : "  (off - doesn't open in TV mode)")
-                                + (a.CloseOnPc && AppLauncher.CanClose(a.Path) ? "  (auto-close in PC mode)" : "  (kept open in PC mode)"));
+                            Console.WriteLine("  " + AppLauncher.NameOf(a) + (a.OpenInTv ? "" : "  (off - doesn't open in " + Modes.Name(Mode.TV) + ")")
+                                + (a.CloseOnPc && AppLauncher.CanClose(a.Path) ? "  (auto-close in " + Modes.Name(Mode.PC) + ")" : "  (kept open in " + Modes.Name(Mode.PC) + ")"));
                         return 0;
                     }
                     if (!SetupSession.TryEnter())
                         throw new InvalidOperationException("Finish or close the setup wizard before switching modes.");
-                    try { SwitchFromCommandLine(cmd); }
+                    try
+                    {
+                        Settings.Load();
+                        SwitchFromCommandLine(code);
+                    }
                     finally { SetupSession.Exit(); }
                     return 0;
                 }
@@ -1955,12 +2334,13 @@ namespace TVMode
                         // Hand the switch to the copy already running (usually in the tray). This process was started
                         // by a click, so it may bring windows to the front: pass that on, so "Keep this setup?" gets focus.
                         Native.AllowSetForegroundWindow(-1 /* ASFW_ANY */);
-                        Native.PostMessage((IntPtr)0xFFFF /* HWND_BROADCAST */, SwitchCommandMessage, (IntPtr)CommandCode(cmd), IntPtr.Zero);
+                        Native.PostMessage((IntPtr)0xFFFF /* HWND_BROADCAST */, SwitchCommandMessage, (IntPtr)code, IntPtr.Zero);
                     }
                     // Otherwise: ask that copy to show its window.
                     else if (cmd != "tray") Native.PostMessage((IntPtr)0xFFFF /* HWND_BROADCAST */, ShowWindowMessage, IntPtr.Zero, IntPtr.Zero);
                     return 0;
                 }
+                Settings.Load();
                 Application.EnableVisualStyles();
                 Application.SetCompatibleTextRenderingDefault(false);
                 // Not running yet: a shortcut starts the app in the tray and switches straight away.
@@ -1969,12 +2349,12 @@ namespace TVMode
             return 0;
         }
 
-        static void SwitchFromCommandLine(string cmd)
+        static void SwitchFromCommandLine(int code)
         {
-            Mode mode = cmd == "pc" ? Mode.PC : cmd == "toggle" ? Modes.Opposite() : Mode.TV;
+            Mode mode = ResolveSwitch(code);
             string refreshNote;
             Modes.Switch(mode, out refreshNote);
-            Console.WriteLine("Switched to " + Modes.Name(mode) + " mode.");
+            Console.WriteLine("Switched to " + Modes.Name(mode) + ".");
             if (refreshNote != null) Console.WriteLine(refreshNote);
             var prof = Settings.For(mode);
             System.Threading.Tasks.Task sound = null;
@@ -1989,7 +2369,7 @@ namespace TVMode
                         Console.Error.WriteLine("Sound: " + err);
                 });
             }
-            if (cmd != "tv-no-apps" && Settings.TvApps.Count > 0)
+            if (code != 3 && (mode == Mode.PC || mode == Mode.TV) && Settings.TvApps.Count > 0)
             {
                 if (mode == Mode.TV) Thread.Sleep(1200); // let the TV finish switching so the apps open there
                 var printLock = new object();

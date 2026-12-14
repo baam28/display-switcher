@@ -1,8 +1,8 @@
-// Version shown under TVMode.exe → Properties → Details (title, product and description are in TVMode.cs).
+// Version shown under DisplaySwitcher.exe → Properties → Details (title, product and description are in TVMode.cs).
 // Bump it for each release, matching the GitHub release tag (e.g. v1.1.0), and keep src/app.manifest in step.
 
 using System.Reflection;
 
-[assembly: AssemblyVersion("1.2.0.0")]
-[assembly: AssemblyFileVersion("1.2.0.0")]
-[assembly: AssemblyInformationalVersion("1.2.0")]
+[assembly: AssemblyVersion("1.3.0.0")]
+[assembly: AssemblyFileVersion("1.3.0.0")]
+[assembly: AssemblyInformationalVersion("1.3.0")]

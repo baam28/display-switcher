@@ -456,14 +456,15 @@ namespace TVMode
     /// <summary>Flat, rounded, hover-aware button.</summary>
     class FlatButton : Control
     {
-        public enum Kind { Primary, Secondary, Ghost, Icon, Mode, Dropdown }
+        public enum Kind { Primary, Secondary, Ghost, Icon, ProfileTab, Dropdown, Danger }
 
         public Kind Style = Kind.Secondary;
         public string Glyph;          // icon-font glyph (optional)
         public Font GlyphFont;
-        public string Subtitle;       // mode cards
+        public string Subtitle;       // profile tabs
         public Font SubtitleFont;
-        public bool Active;           // mode cards: this mode is on
+        public bool Active;           // active profile or open dropdown
+        public bool Selected;         // profile currently being edited
         public float Radius = 8;
         bool hover, down;
 
@@ -478,7 +479,9 @@ namespace TVMode
 
         protected override AccessibleObject CreateAccessibilityInstance()
         {
-            return new ActionAccessibleObject(this, () => OnClick(EventArgs.Empty));
+            return new ActionAccessibleObject(this, () => OnClick(EventArgs.Empty),
+                Style == Kind.ProfileTab ? "Select profile" : "Press",
+                () => Selected ? AccessibleStates.Selected : AccessibleStates.None);
         }
 
         protected override void OnTextChanged(EventArgs e) { base.OnTextChanged(e); Invalidate(); }
@@ -489,6 +492,12 @@ namespace TVMode
         protected override void OnGotFocus(EventArgs e) { Invalidate(); base.OnGotFocus(e); }
         protected override void OnLostFocus(EventArgs e) { Invalidate(); base.OnLostFocus(e); }
         protected override void OnEnabledChanged(EventArgs e) { Cursor = Enabled ? Cursors.Hand : Cursors.Default; Invalidate(); base.OnEnabledChanged(e); }
+        protected override bool IsInputKey(Keys keyData)
+        {
+            Keys key = keyData & Keys.KeyCode;
+            return (Style == Kind.ProfileTab && (key == Keys.Left || key == Keys.Right || key == Keys.Home || key == Keys.End))
+                || base.IsInputKey(keyData);
+        }
 
         protected override void OnKeyUp(KeyEventArgs e)
         {
@@ -514,21 +523,28 @@ namespace TVMode
                 case Kind.Icon:
                     fill = down ? Theme.Pressed : hover ? Theme.Hover : parentBg; border = fill; text = Theme.Muted;
                     if (hover) text = Theme.Fg; break;
-                case Kind.Mode:
-                    fill = down ? Theme.Pressed : hover ? Theme.Hover : Active ? Theme.AccentSoft : Theme.Card;
-                    border = Active ? Theme.Accent : Theme.CardBorder; break;
+                case Kind.ProfileTab:
+                    fill = down ? Theme.Pressed : hover ? Theme.Hover : Selected ? Theme.AccentSoft : Theme.Card;
+                    border = Selected ? Theme.Accent : Theme.CardBorder; break;
+                case Kind.Danger:
+                    fill = down ? Theme.Pressed : hover ? Theme.DangerSoft : parentBg;
+                    border = fill; text = Theme.Danger; break;
                 case Kind.Dropdown:
                     fill = down ? Theme.Pressed : hover || Active ? Theme.Hover : Theme.Inset;
                     border = Theme.CardBorder; text = ForeColor; break;
                 default:
                     fill = down ? Theme.Pressed : hover ? Theme.Hover : Theme.Card; border = Theme.CardBorder; break;
             }
-            if (!Enabled) { text = Theme.Faint; }
+            if (!Enabled)
+            {
+                text = Theme.Faint;
+                if (Style == Kind.Primary) { fill = Theme.Inset; border = Theme.CardBorder; }
+            }
 
             var rect = new RectangleF(0.5f, 0.5f, Width - 1.5f, Height - 1.5f);
             using (var path = Theme.RoundRect(rect, Radius * f))
             using (var b = new SolidBrush(fill))
-            using (var p = new Pen(border, Style == Kind.Mode && Active ? Math.Max(1.5f, 2 * f) : 1))
+            using (var p = new Pen(border, Style == Kind.ProfileTab && Selected ? Math.Max(1.5f, 2 * f) : 1))
             {
                 g.FillPath(b, path);
                 if (border != fill) g.DrawPath(p, path);
@@ -536,25 +552,25 @@ namespace TVMode
             if (Focused && ShowFocusCues) Theme.DrawFocus(g, ClientRectangle, f);
 
             var flags = TextFormatFlags.NoPrefix | TextFormatFlags.EndEllipsis | TextFormatFlags.VerticalCenter;
-            if (Style == Kind.Mode)
+            if (Style == Kind.ProfileTab)
             {
-                int pad = (int)(16 * f);
+                int pad = (int)(13 * f);
                 int glyphW = 0;
                 if (Glyph != null && GlyphFont != null)
                 {
-                    glyphW = (int)(36 * f);
+                    glyphW = (int)(24 * f);
                     var gr = new Rectangle(pad, 0, glyphW, Height);
-                    TextRenderer.DrawText(g, Glyph, GlyphFont, gr, Active ? Theme.Accent : Theme.Muted, fill,
+                    TextRenderer.DrawText(g, Glyph, GlyphFont, gr, Selected ? Theme.Accent : Theme.Muted, fill,
                         TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding);
                 }
-                int tx = pad + glyphW + (int)(12 * f);
+                int tx = pad + glyphW + (int)(8 * f);
                 int titleH = (int)(Font.GetHeight() + 2);
                 int subH = SubtitleFont != null ? (int)(SubtitleFont.GetHeight() + 2) : 0;
                 int top = (Height - titleH - subH) / 2;
                 TextRenderer.DrawText(g, Text, Font, new Rectangle(tx, top, Width - tx - pad, titleH), text, fill, flags | TextFormatFlags.Left);
                 if (subH > 0 && !string.IsNullOrEmpty(Subtitle))
                     TextRenderer.DrawText(g, Subtitle, SubtitleFont, new Rectangle(tx, top + titleH, Width - tx - pad, subH),
-                        Active ? Theme.AccentHover : Theme.Muted, fill, flags | TextFormatFlags.Left);
+                        Active ? Theme.Success : Theme.Muted, fill, flags | TextFormatFlags.Left);
                 return;
             }
 
@@ -598,39 +614,6 @@ namespace TVMode
         public bool TextAlignLeft;
 
         float DeviceDpiScale() { return IsHandleCreated ? UiNative.DpiOf(Handle) / 96f : 1f; }
-    }
-
-    /// <summary>Small rounded status label.</summary>
-    class Pill : Control
-    {
-        public Color Fill = Theme.AccentSoft;
-        public Color TextFg = Theme.AccentHover;
-
-        public Pill()
-        {
-            SetStyle(ControlStyles.AllPaintingInWmPaint | ControlStyles.UserPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw, true);
-            AccessibleRole = AccessibleRole.StaticText;
-        }
-
-        /// <summary>Sizes the pill to its text.</summary>
-        public void Fit(Scaler sc)
-        {
-            AccessibleName = Text;
-            var ts = TextRenderer.MeasureText(Text, Font, Size.Empty, TextFormatFlags.NoPadding | TextFormatFlags.NoPrefix);
-            Width = ts.Width + sc.S(22);
-        }
-
-        protected override void OnPaint(PaintEventArgs e)
-        {
-            var g = e.Graphics;
-            g.Clear(Parent != null ? Parent.BackColor : Theme.Bg);
-            g.SmoothingMode = SmoothingMode.AntiAlias;
-            using (var path = Theme.RoundRect(new RectangleF(0, 0, Width - 1, Height - 1), Height / 2f))
-            using (var b = new SolidBrush(Fill))
-                g.FillPath(b, path);
-            TextRenderer.DrawText(g, Text, Font, ClientRectangle, TextFg, Fill,
-                TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPrefix);
-        }
     }
 
     /// <summary>On/off switch with a label, like Windows 11 settings.</summary>
@@ -1269,6 +1252,13 @@ namespace TVMode
             if (Recording)
             {
                 TextRenderer.DrawText(g, "Press the keys you want...", Font, ClientRectangle, Theme.AccentHover, fill,
+                    TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter);
+                return;
+            }
+
+            if (Combo.Length == 0)
+            {
+                TextRenderer.DrawText(g, "Click to set a hotkey", Font, ClientRectangle, Theme.Muted, fill,
                     TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter);
                 return;
             }

@@ -1,4 +1,4 @@
-# Builds TVMode.exe using the C# compiler that ships with Windows (.NET Framework 4.x). No installs needed.
+# Builds DisplaySwitcher.exe using the C# compiler that ships with Windows (.NET Framework 4.x). No installs needed.
 $ErrorActionPreference = 'Stop'
 $csc = Join-Path $env:WINDIR 'Microsoft.NET\Framework64\v4.0.30319\csc.exe'
 if (-not (Test-Path $csc)) { $csc = Join-Path $env:WINDIR 'Microsoft.NET\Framework\v4.0.30319\csc.exe' }
@@ -24,7 +24,7 @@ if (-not (Test-Path $ico)) {
         $path.CloseFigure()
         $brush = New-Object System.Drawing.Drawing2D.LinearGradientBrush (New-Object System.Drawing.PointF 0, 0), (New-Object System.Drawing.PointF $s, $s), ([System.Drawing.Color]::FromArgb(86, 156, 255)), ([System.Drawing.Color]::FromArgb(52, 98, 230))
         $g.FillPath($brush, $path)
-        # white TV: rounded screen outline + stand
+        # white display: rounded screen outline + stand
         $pen = New-Object System.Drawing.Pen ([System.Drawing.Color]::White), ([single][Math]::Max(1.2, $s * 0.075))
         $pen.LineJoin = 'Round'; $pen.StartCap = 'Round'; $pen.EndCap = 'Round'
         $x = $s * 0.2; $y = $s * 0.24; $tw = $s * 0.6; $th = $s * 0.4
@@ -53,9 +53,9 @@ if (-not (Test-Path $ico)) {
 
 $sources = Get-ChildItem $src -Filter *.cs | ForEach-Object { $_.FullName }
 & $csc /nologo /target:winexe /optimize+ /platform:anycpu `
-    /out:"$root\TVMode.exe" `
+    /out:"$root\DisplaySwitcher.exe" `
     /win32manifest:"$src\app.manifest" /win32icon:"$ico" /resource:"$ico",TVMode.app.ico `
     /reference:System.dll /reference:System.Core.dll /reference:System.Drawing.dll /reference:System.Windows.Forms.dll `
     $sources
 if ($LASTEXITCODE -ne 0) { throw "Build failed ($LASTEXITCODE)" }
-Write-Host "Built $root\TVMode.exe"
+Write-Host "Built $root\DisplaySwitcher.exe"

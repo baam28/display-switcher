@@ -2,6 +2,7 @@
 
 using System;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.Drawing;
 using System.IO;
 using System.Linq;
@@ -14,19 +15,30 @@ namespace TVMode
     // ------------------------------------------------------------------ Main window
     class MainForm : ThemedForm
     {
-        const int HOTKEY_TOGGLE = 1;
-        const float W = 640;
-        const float WindowPadding = 16, CardGap = 12;
+        const int HOTKEY_TOGGLE = 1, HOTKEY_TEST = 2, FIRST_PROFILE_HOTKEY = 100;
+        const float WindowPadding = 24, CardGap = 10, TabHeight = 56;
+        const int ProfileScrollDurationMs = 165;
 
-        bool allowShow, exiting, trayHintShown, hotkeyRegistered;
+        bool allowShow, exiting, trayHintShown, recordingHotkey;
+        readonly Dictionary<int, Mode> registeredHotkeys = new Dictionary<int, Mode>();
         Mode currentMode = Mode.Unknown;
+        Mode selectedMode;
+        bool showingApps;
+        int visibleTabs;
+        float windowWidth, tabStep;
+        double profileScrollPosition;
+        int profileScrollStart, profileScrollTarget;
+        readonly Stopwatch profileScrollClock = new Stopwatch();
+        readonly System.Windows.Forms.Timer profileScrollTimer = new System.Windows.Forms.Timer { Interval = 15 };
+        List<DisplayTarget> displays;
+        List<AudioDevice> audioOutputs;
 
         // controls (recreated on every BuildUi)
-        Pill pill;
-        FlatButton btnPc, btnTv;
-        ProfileUi pcUi, tvUi;
-        Card setupCard;
-        Label setupHeading, setupDetail;
+        Label activeProfile, cycleShortcut;
+        readonly List<ProfileTab> tabs = new List<ProfileTab>();
+        Panel profileViewport, profileStrip, editorViewport;
+        HScrollBar profileScroll;
+        ProfileUi editor;
         Card appCard;
         Card appRows;
         FlatButton addAppButton;
@@ -41,17 +53,24 @@ namespace TVMode
         Icon appIcon, trayIcon;
         System.Windows.Forms.Timer refreshTimer, displayChangeTimer, statusTimer;
         SettingsDialog settingsDialog;
+        ProfileHotkeyDialog profileHotkeyDialog;
         bool setupOpen;
         Thread appWorker;
         volatile int switchVersion;
 
+        class ProfileTab
+        {
+            public Mode Mode;
+            public FlatButton Button;
+        }
+
         class ProfileUi
         {
             public Mode Mode;
-            public Card Box;
+            public Card Header, Body;
             public CheckList Screens;
-            public Label Layout, Sound;
-            public FlatButton Save, LayoutMenu;
+            public Label Layout, State, EmptyScreens;
+            public FlatButton Apply, Rename, Hotkey, Wizard, Forget, Arrange, DisplaysTab, AppsTab;
             public ToolTip LayoutTip;
             public SoundPicker Audio;
         }
@@ -63,6 +82,7 @@ namespace TVMode
         {
             this.startCommand = startCommand;
             allowShow = !startHidden;
+            selectedMode = Settings.LastMode == Mode.Unknown ? Mode.PC : Settings.LastMode;
             Text = Program.AppName;
             FormBorderStyle = FormBorderStyle.FixedSingle;
             MaximizeBox = false;
@@ -83,6 +103,7 @@ namespace TVMode
             SystemEvents.DisplaySettingsChanged += OnDisplaySettingsChanged;
             statusTimer = new System.Windows.Forms.Timer { Interval = 6000 };
             statusTimer.Tick += delegate { DismissStatus(); };
+            profileScrollTimer.Tick += AnimateProfileStrip;
 
             // Keep the "Start with Windows" entry pointing at this exe if it was moved.
             try { if (Settings.StartWithWindows) Settings.StartWithWindows = true; } catch { }
@@ -105,168 +126,445 @@ namespace TVMode
 
         protected override void BuildUi()
         {
+            profileScrollTimer.Stop();
             ClearUi();
+            tabs.Clear();
+            editor = null;
             appCard = null;
 
-            // Header
-            AddLabel(this, Program.AppName, WindowPadding, 16, 184, 32, Sc.Title(), Theme.Fg, ContentAlignment.MiddleLeft);
-            pill = Place(this, new Pill { Font = Sc.Small(true), Visible = false }, 200 + CardGap, 20, 100, 24);
-            var btnSettings = IconButton(Theme.GlyphSettings, "Settings", W - WindowPadding - 32);
-            btnSettings.Click += delegate { OpenSettings(); };
-            var btnRefresh = IconButton(Theme.GlyphRefresh, "Refresh", W - WindowPadding - 32 - 40);
-            btnRefresh.Click += delegate { RefreshAll(); SetStatus("Refreshed.", false); };
+            var work = (IsHandleCreated ? Screen.FromHandle(Handle) : Screen.PrimaryScreen).WorkingArea;
+            windowWidth = Math.Max(580, Math.Min(840, (work.Width - 24) / Sc.F));
+            float width = windowWidth - 2 * WindowPadding;
 
-            // Mode buttons
-            float colW = (W - 2 * WindowPadding - CardGap) / 2;
-            btnPc = ModeButton("PC mode", Theme.GlyphPc, WindowPadding, colW);
-            btnTv = ModeButton("TV mode", Theme.GlyphTv, WindowPadding + colW + CardGap, colW);
-            btnPc.Click += delegate { DoSwitch(Mode.PC); };
-            btnTv.Click += delegate { DoSwitch(Mode.TV); };
+            var mark = Place(this, new Panel(), WindowPadding, 19, 34, 34);
+            mark.Paint += (sender, e) => e.Graphics.DrawIcon(appIcon, mark.ClientRectangle);
+            AddLabel(this, Program.AppName, WindowPadding + 46, 13, width - 350, 28, Sc.Title(), Theme.Fg, ContentAlignment.MiddleLeft);
+            activeProfile = AddLabel(this, "", WindowPadding + 46, 41, width - 350, 20, Sc.Body(), Theme.Muted, ContentAlignment.MiddleLeft);
 
-            // Profiles
-            pcUi = BuildProfile(Mode.PC, "PC profile", WindowPadding, colW);
-            tvUi = BuildProfile(Mode.TV, "TV profile", WindowPadding + colW + CardGap, colW);
-            BuildSetupCard();
+            var settings = ToolbarButton("Settings", Theme.GlyphSettings, windowWidth - WindowPadding - 90, 90);
+            settings.Click += delegate { OpenSettings(); };
+            var refresh = ToolbarButton("Refresh", Theme.GlyphRefresh, settings.Left / Sc.F - 94, 86);
+            refresh.Click += delegate
+            {
+                DismissStatus();
+                RefreshAll();
+                if (!statusError) SetStatus("Displays and sound outputs refreshed.", false);
+            };
+            var add = ToolbarButton("Add profile", "\uE710", refresh.Left / Sc.F - 120, 112);
+            add.Click += delegate { AddProfile(); };
+
+            AddLabel(this, "Profiles", WindowPadding, 76, 112, 22, Sc.Body(true), Theme.Fg, ContentAlignment.MiddleLeft);
+            cycleShortcut = AddLabel(this, "", WindowPadding + 118, 76, width - 118, 22, Sc.Small(), Theme.Muted,
+                ContentAlignment.MiddleRight);
+
+            profileViewport = Place(this, new Panel { AccessibleName = "Profiles", AccessibleRole = AccessibleRole.PageTabList },
+                WindowPadding, 104, width, TabHeight);
+            profileStrip = Place(profileViewport, new Panel(), 0, 0, width, TabHeight);
+            profileScroll = Place(this, new HScrollBar { AccessibleName = "Scroll profiles",
+                TabStop = true }, WindowPadding, 104 + TabHeight + 5, width, 18);
+            Native.ApplyScrollbarTheme(profileScroll);
+            profileScroll.Scroll += OnProfileScroll;
+            profileScroll.ValueChanged += delegate { SyncProfileStrip(); };
+            profileViewport.MouseWheel += ScrollProfileTabs;
+            profileStrip.MouseWheel += ScrollProfileTabs;
+
+            editorViewport = Place(this, new Panel { AutoScroll = true }, WindowPadding, 0, width, 1);
+            editorViewport.Width += SystemInformation.VerticalScrollBarWidth;
+            Native.ApplyScrollbarTheme(editorViewport);
 
             statusToast = new StatusToast(Sc);
             statusToast.Dismissed += delegate { DismissStatus(); };
             Controls.Add(statusToast);
 
+            RebuildProfileStrip();
+            BuildEditor();
             RefreshAll();
-            ActiveControl = btnPc;
+            ActiveControl = tabs.First(tab => tab.Mode == selectedMode).Button;
         }
 
-        FlatButton IconButton(string glyph, string tip, float x)
+        FlatButton ToolbarButton(string text, string glyph, float x, float width)
         {
-            var b = Place(this, new FlatButton { Style = FlatButton.Kind.Icon, Glyph = glyph, GlyphFont = Sc.Icons(16), Text = tip, AccessibleName = tip }, x, 16, 32, 32);
-            new ToolTip().SetToolTip(b, tip);
-            return b;
+            return Place(this, new FlatButton { Text = text, Glyph = glyph, GlyphFont = Sc.Icons(13), Font = Sc.Body(true) },
+                x, 23, width, 34);
         }
 
-        FlatButton ModeButton(string title, string glyph, float x, float w)
+        void RebuildProfileStrip(bool animateSelection = false)
         {
-            return Place(this, new FlatButton
+            profileScrollTimer.Stop();
+            double previousPosition = profileScrollPosition;
+            var old = tabs.ToArray();
+            tabs.Clear();
+            foreach (var tab in old) tab.Button.Dispose();
+            var modes = Settings.ProfileModes.ToList();
+            float width = windowWidth - 2 * WindowPadding;
+            visibleTabs = Math.Min(modes.Count, width >= 672 ? 3 : 2);
+            tabStep = (width + CardGap) / visibleTabs;
+            var tips = new ToolTip();
+            foreach (var mode in modes)
             {
-                Style = FlatButton.Kind.Mode, Text = title, Font = Sc.Body(true), Glyph = glyph, GlyphFont = Sc.Icons(24),
-                SubtitleFont = Sc.Small(), Radius = 12
-            }, x, 64, w, 64);
+                float x = tabs.Count * tabStep;
+                var button = Place(profileStrip, new FlatButton
+                {
+                    Style = FlatButton.Kind.ProfileTab, Text = Modes.Name(mode), AccessibleRole = AccessibleRole.PageTab,
+                    Font = Sc.Body(true), SubtitleFont = Sc.Small(), Glyph = Theme.GlyphMonitor, GlyphFont = Sc.Icons(18), Radius = 9
+                }, x, 0, tabStep - CardGap, TabHeight);
+                tabs.Add(new ProfileTab { Mode = mode, Button = button });
+                tips.SetToolTip(button, Modes.Name(mode));
+                button.Click += delegate { SelectProfile(mode); };
+                button.Enter += delegate { ShowProfile(mode); };
+                button.MouseWheel += ScrollProfileTabs;
+                button.KeyDown += (sender, e) => NavigateProfiles(mode, e);
+            }
+            tabs[0].Button.Disposed += delegate { tips.Dispose(); };
+
+            profileStrip.Width = tabs.Last().Button.Right;
+            profileScroll.LargeChange = profileViewport.Width;
+            profileScroll.SmallChange = Sc.S(tabStep);
+            profileScroll.Maximum = profileViewport.Width + MaximumProfileOffset - 1;
+            profileScroll.Visible = MaximumProfileOffset > 0;
+            SetProfileOffset((int)Math.Round(previousPosition * Sc.S(tabStep)));
+            ShowProfile(selectedMode, animateSelection);
         }
 
-        ProfileUi BuildProfile(Mode mode, string title, float x, float w)
+        void NavigateProfiles(Mode mode, KeyEventArgs e)
         {
+            int index = tabs.FindIndex(tab => tab.Mode == mode);
+            switch (e.KeyCode)
+            {
+                case Keys.Left: index--; break;
+                case Keys.Right: index++; break;
+                case Keys.Home: index = 0; break;
+                case Keys.End: index = tabs.Count - 1; break;
+                default: return;
+            }
+            e.SuppressKeyPress = true;
+            var target = tabs[Math.Max(0, Math.Min(index, tabs.Count - 1))];
+            SelectProfile(target.Mode);
+            target.Button.Focus();
+        }
+
+        void ScrollProfileTabs(object sender, MouseEventArgs e)
+        {
+            if (MaximumProfileOffset == 0 || e.Delta == 0) return;
+            int distance = (int)Math.Round(e.Delta * (Sc.S(tabStep) / 120.0));
+            ScrollProfilesTo(PendingProfileOffset - distance, true);
+            var handled = e as HandledMouseEventArgs;
+            if (handled != null) handled.Handled = true;
+        }
+
+        int MaximumProfileOffset
+        {
+            get { return tabs.Count > visibleTabs ? Math.Max(0, profileStrip.Width - profileViewport.Width) : 0; }
+        }
+
+        int PendingProfileOffset
+        {
+            get { return profileScrollTimer.Enabled ? profileScrollTarget : profileScroll.Value; }
+        }
+
+        void SyncProfileStrip()
+        {
+            profileStrip.Left = -profileScroll.Value;
+            profileScrollPosition = profileScroll.Value / (double)Sc.S(tabStep);
+        }
+
+        void SetProfileOffset(int offset)
+        {
+            int value = Math.Max(0, Math.Min(offset, MaximumProfileOffset));
+            if (profileScroll.Value != value) profileScroll.Value = value;
+            else SyncProfileStrip();
+        }
+
+        void OnProfileScroll(object sender, ScrollEventArgs e)
+        {
+            if (e.Type == ScrollEventType.EndScroll) return;
+            if (e.Type == ScrollEventType.ThumbTrack || e.Type == ScrollEventType.ThumbPosition || !SystemInformation.UIEffectsEnabled)
+            {
+                profileScrollTimer.Stop();
+                return;
+            }
+
+            int target = e.NewValue;
+            switch (e.Type)
+            {
+                case ScrollEventType.SmallIncrement: target = PendingProfileOffset + profileScroll.SmallChange; break;
+                case ScrollEventType.SmallDecrement: target = PendingProfileOffset - profileScroll.SmallChange; break;
+                case ScrollEventType.LargeIncrement: target = PendingProfileOffset + profileScroll.LargeChange; break;
+                case ScrollEventType.LargeDecrement: target = PendingProfileOffset - profileScroll.LargeChange; break;
+            }
+            e.NewValue = e.OldValue;
+            ScrollProfilesTo(target, true);
+        }
+
+        void ScrollProfilesTo(int offset, bool animate)
+        {
+            int target = Math.Max(0, Math.Min(offset, MaximumProfileOffset));
+            if (animate && profileScrollTimer.Enabled && target == profileScrollTarget) return;
+            profileScrollTimer.Stop();
+            if (!animate || !SystemInformation.UIEffectsEnabled || target == profileScroll.Value)
+            {
+                SetProfileOffset(target);
+                return;
+            }
+            profileScrollStart = profileScroll.Value;
+            profileScrollTarget = target;
+            profileScrollClock.Restart();
+            profileScrollTimer.Start();
+        }
+
+        void AnimateProfileStrip(object sender, EventArgs e)
+        {
+            if (!profileScrollTimer.Enabled) return;
+            double progress = Math.Min(1.0, profileScrollClock.Elapsed.TotalMilliseconds / ProfileScrollDurationMs);
+            double remaining = 1.0 - progress;
+            double eased = 1.0 - remaining * remaining * remaining;
+            SetProfileOffset(profileScrollStart + (int)Math.Round((profileScrollTarget - profileScrollStart) * eased));
+            if (progress == 1.0) profileScrollTimer.Stop();
+        }
+
+        void ShowProfile(Mode mode, bool animate = true)
+        {
+            var tab = tabs.Find(candidate => candidate.Mode == mode);
+            if (tab == null) return;
+            int left = tab.Button.Left, right = tab.Button.Right;
+            int target = PendingProfileOffset;
+            if (left < target) ScrollProfilesTo(left, animate);
+            else if (right > target + profileViewport.Width) ScrollProfilesTo(right - profileViewport.Width, animate);
+        }
+
+        void SelectProfile(Mode mode)
+        {
+            if (selectedMode == mode) return;
+            selectedMode = mode;
+            showingApps = false;
+            ShowProfile(mode);
+            BuildEditor();
+            UpdateModeIndicators();
+        }
+
+        void AddProfile()
+        {
+            Mode mode;
+            try { mode = Settings.AddProfile(); }
+            catch (Exception ex)
+            {
+                SetStatus("Couldn't add a profile: " + ex.Message, true);
+                return;
+            }
+            DismissStatus();
+            selectedMode = mode;
+            showingApps = false;
+            RebuildProfileStrip(true);
+            BuildEditor();
+            UpdateModeIndicators();
+            editor.Screens.Focus();
+            SetStatus(Modes.Name(mode) + " added. Choose its screens or capture the current layout.", false);
+        }
+
+        void OpenProfileHotkey(Mode mode)
+        {
+            if (profileHotkeyDialog != null)
+            {
+                if (profileHotkeyDialog.Mode == mode) { profileHotkeyDialog.Activate(); return; }
+                profileHotkeyDialog.Close();
+            }
+            profileHotkeyDialog = new ProfileHotkeyDialog(this, mode, UiNative.DpiOf(Handle));
+            profileHotkeyDialog.FormClosed += delegate { profileHotkeyDialog = null; };
+            profileHotkeyDialog.Show(this);
+        }
+
+        void RenameProfile(Mode mode)
+        {
+            using (var dialog = new RenameProfileDialog(mode, UiNative.DpiOf(Handle)))
+                if (dialog.ShowDialog(this) != DialogResult.OK) return;
+
+            DismissStatus();
+            RebuildProfileStrip();
+            BuildEditor();
+            if (profileHotkeyDialog != null && profileHotkeyDialog.Mode == mode)
+                profileHotkeyDialog.Text = Modes.Name(mode) + " hotkey";
+            UpdateModeIndicators();
+            editor.Rename.Focus();
+            SetStatus("Profile renamed to " + Modes.Name(mode) + ".", false);
+        }
+
+        void ConfirmProfileDeletion(Mode mode)
+        {
+            string name = Modes.Name(mode);
+            if (MessageBox.Show(this, "Delete " + name + " and its saved screens, layout, sound output, and hotkey?",
+                "Delete profile", MessageBoxButtons.OKCancel, MessageBoxIcon.Warning, MessageBoxDefaultButton.Button2) == DialogResult.OK)
+                DeleteProfile(mode);
+        }
+
+        void DeleteProfile(Mode mode)
+        {
+            string name = Modes.Name(mode);
+            if (!SetupSession.TryEnter())
+            {
+                SetStatus("Wait for the current switch to finish before deleting a profile.", true);
+                return;
+            }
+            try { Settings.DeleteProfile(mode); }
+            catch (Exception ex)
+            {
+                SetStatus("Couldn't delete " + name + ": " + ex.Message, true);
+                return;
+            }
+            finally { SetupSession.Exit(); }
+
+            if (profileHotkeyDialog != null && profileHotkeyDialog.Mode == mode) profileHotkeyDialog.Close();
+            int hotkeyId = registeredHotkeys.FirstOrDefault(entry => entry.Value == mode).Key;
+            if (hotkeyId != 0)
+            {
+                Native.UnregisterHotKey(Handle, hotkeyId);
+                registeredHotkeys.Remove(hotkeyId);
+            }
+            DismissStatus();
+            int previousIndex = tabs.FindIndex(tab => tab.Mode == mode);
+            var remaining = Settings.ProfileModes.ToList();
+            selectedMode = remaining[Math.Min(Math.Max(0, previousIndex), remaining.Count - 1)];
+            showingApps = false;
+            RebuildProfileStrip();
+            BuildEditor();
+            UpdateModeIndicators();
+            tabs.First(tab => tab.Mode == selectedMode).Button.Focus();
+            SetStatus(name + " deleted.", false);
+        }
+
+        void BuildEditor()
+        {
+            if (appCard != null) { appCard.Dispose(); appCard = null; }
+            if (editor != null) { editor.Header.Dispose(); editor.Body.Dispose(); }
+            editorViewport.AutoScrollPosition = Point.Empty;
+
+            Mode mode = selectedMode;
+            string name = Modes.Name(mode);
+            float w = windowWidth - 2 * WindowPadding;
             var ui = new ProfileUi { Mode = mode };
-            ui.Box = Place(this, new Card { Radius = 12 * Sc.F, AccessibleName = title, AccessibleRole = AccessibleRole.Grouping },
-                x, 128 + CardGap, w, 208);
-            float iw = w - 32;
+            editor = ui;
+            ui.Header = Place(this, new Card { Radius = Sc.S(12), AccessibleName = name, AccessibleRole = AccessibleRole.Grouping },
+                WindowPadding, 0, w, 112);
+            var title = AddLabel(ui.Header, name, 18, 12, w - 202, 29, Sc.Title(), Theme.Fg, ContentAlignment.MiddleLeft);
+            ui.State = AddLabel(ui.Header, "", 18, 42, w - 202, 22, Sc.Body(), Theme.Muted, ContentAlignment.MiddleLeft);
+            ui.Apply = Place(ui.Header, new FlatButton { Text = "Switch to this profile", Style = FlatButton.Kind.Primary, Font = Sc.Body(true) },
+                w - 178, 17, 160, 36);
+            ui.Apply.Click += delegate { DoSwitch(mode); };
 
-            AddLabel(ui.Box, title, 16, 16, iw, 24, Sc.Body(true), Theme.Fg, ContentAlignment.MiddleLeft);
-
-            Caption(ui.Box, "Screens to turn on", 16, 48, iw);
-            ui.Screens = Place(ui.Box, new CheckList
+            if (mode == Mode.TV)
             {
-                Font = Sc.Body(), DetailFont = Sc.Small(true), GlyphFont = Sc.Icons(16), RowHeight = Sc.S(32),
-                AccessibleName = title + " screens"
-            }, 16, 64, iw, 32);
+                ui.DisplaysTab = Place(ui.Header, new FlatButton { Text = "Displays & sound", Font = Sc.Body(true) }, 18, 74, 132, 28);
+                ui.DisplaysTab.Click += delegate { ShowApps(false); };
+                ui.AppsTab = Place(ui.Header, new FlatButton { Font = Sc.Body(true) }, 158, 74, 72, 28);
+                ui.AppsTab.Click += delegate { ShowApps(true); };
+                ui.Wizard = Place(ui.Header, new FlatButton { Text = "Setup wizard", Font = Sc.Body() }, w - 294, 74, 96, 28);
+                ui.Wizard.Click += delegate { OpenSetup(); };
+            }
+
+            bool additional = (int)mode > 2;
+            ui.Rename = Place(ui.Header, new FlatButton { Text = "Rename", Font = Sc.Body() },
+                additional ? w - 282 : w - 190, 74, 78, 28);
+            ui.Rename.Click += delegate { RenameProfile(mode); };
+            ui.Hotkey = Place(ui.Header, new FlatButton { Text = "Set hotkey", Font = Sc.Body() },
+                additional ? w - 196 : w - 104, 74, 86, 28);
+            ui.Hotkey.Click += delegate { OpenProfileHotkey(mode); };
+            if (additional)
+            {
+                var delete = Place(ui.Header, new FlatButton { Text = "Delete profile", Style = FlatButton.Kind.Danger, Font = Sc.Body() },
+                    w - 102, 74, 84, 28);
+                delete.Click += delegate { ConfirmProfileDeletion(mode); };
+            }
+
+            ui.Body = Place(editorViewport, new Card { Radius = Sc.S(12), AccessibleName = name + " display and sound settings",
+                AccessibleRole = AccessibleRole.Grouping }, 0, 0, w, 232);
+
+            float rightWidth = Math.Max(214, (w - 52) * 0.40f);
+            float right = w - 18 - rightWidth, leftWidth = right - 36;
+            Place(ui.Body, new Panel { BackColor = Theme.CardBorder }, right - 9, 16, 1, 200);
+            Caption(ui.Body, "Screens to turn on", 18, 16, leftWidth);
+            ui.Screens = Place(ui.Body, new CheckList
+            {
+                Font = Sc.Body(), DetailFont = Sc.Small(true), GlyphFont = Sc.Icons(16), RowHeight = Sc.S(35),
+                AccessibleName = name + " screens"
+            }, 18, 40, leftWidth, 140);
             ui.Screens.RowToggled += delegate { SaveScreens(ui); };
+            ui.EmptyScreens = AddLabel(ui.Body, "No displays detected", 28, 46, leftWidth - 20, 28,
+                Sc.Body(), Theme.Muted, ContentAlignment.MiddleLeft);
+            AddLabel(ui.Body, "Screen and sound selections save automatically.", 18, 194, leftWidth, 26,
+                Sc.Small(), Theme.Muted, ContentAlignment.MiddleLeft);
 
-            ui.Layout = AddLabel(ui.Box, "", 16, 0, iw - 96, 32, Sc.Body(), Theme.Fg, ContentAlignment.MiddleLeft);
-            ui.Save = Place(ui.Box, new FlatButton { Text = "Save", Font = Sc.Body(true), AccessibleName = "Save " + title + " layout" },
-                w - 16 - 88, 0, 48, 32);
-            ui.Save.Click += delegate { SaveCurrentLayout(ui); };
-            ui.LayoutMenu = Place(ui.Box, new FlatButton { Style = FlatButton.Kind.Icon, Glyph = "\uE712", GlyphFont = Sc.Icons(16),
-                AccessibleName = title + " layout options" }, w - 16 - 32, 0, 32, 32);
-            ui.LayoutMenu.Click += delegate { ShowLayoutMenu(ui); };
-            ui.LayoutTip = new ToolTip();
-            ui.Box.Disposed += delegate { ui.LayoutTip.Dispose(); };
-            ui.LayoutTip.SetToolTip(ui.Save, "Save the screens and layout you are using now");
-            ui.LayoutTip.SetToolTip(ui.LayoutMenu, "Layout options");
-
-            ui.Sound = Caption(ui.Box, "Sound", 16, 0, iw);
-            ui.Audio = Place(ui.Box, new SoundPicker(Sc, title + " sound output"), 16, 0, iw, 32);
+            Caption(ui.Body, "Sound output", right, 16, rightWidth);
+            ui.Audio = Place(ui.Body, new SoundPicker(Sc, name + " sound output"), right, 40, rightWidth, 34);
             ui.Audio.SelectionChanged += delegate { OnAudioChanged(ui); };
-            return ui;
+
+            Caption(ui.Body, "Display layout", right, 98, rightWidth);
+            ui.Layout = AddLabel(ui.Body, "", right, 120, rightWidth, 28, Sc.Body(), Theme.Fg, ContentAlignment.MiddleLeft);
+            var capture = Place(ui.Body, new FlatButton { Text = "Capture current layout", Font = Sc.Body(true) },
+                right, 151, rightWidth - 68, 32);
+            capture.Click += delegate { SaveCurrentLayout(ui); };
+            ui.Forget = Place(ui.Body, new FlatButton { Text = "Forget", Font = Sc.Body() }, w - 78, 151, 60, 32);
+            ui.Forget.Click += delegate { ForgetLayout(ui); };
+            ui.Arrange = Place(ui.Body, new FlatButton { Text = "Arrange screens", Font = Sc.Body(true) }, right, 189, rightWidth, 32);
+            ui.Arrange.Click += delegate { ArrangeScreens(ui); };
+
+            ui.LayoutTip = new ToolTip();
+            ui.Header.Disposed += delegate { ui.LayoutTip.Dispose(); };
+            ui.LayoutTip.SetToolTip(title, name);
+            ui.LayoutTip.SetToolTip(capture, "Save the screens and layout you are using now");
+            ui.LayoutTip.SetToolTip(ui.Forget, "Use the layout Windows remembers");
+            FillScreens(ui, displays ?? new List<DisplayTarget>());
+            FillAudio(ui, audioOutputs ?? new List<AudioDevice>());
+            UpdateLayoutLabel(ui);
         }
 
-        void LayoutProfile(ProfileUi ui)
+        void ShowApps(bool show)
         {
-            ui.Screens.Height = Math.Max(1, Math.Min(4, ui.Screens.Rows.Count)) * ui.Screens.RowHeight;
-            int bottom = ui.Screens.Bottom;
-            ui.Layout.Top = ui.Save.Top = ui.LayoutMenu.Top = bottom + Sc.S(8);
-            ui.Sound.Top = bottom + Sc.S(48);
-            ui.Audio.Top = bottom + Sc.S(64);
-            ui.Box.Height = ui.Audio.Bottom + Sc.S(16);
-        }
-
-        void BuildSetupCard()
-        {
-            float width = W - 2 * WindowPadding;
-            setupCard = Place(this, new Card { Radius = Sc.S(12), Visible = false, AccessibleRole = AccessibleRole.Grouping },
-                WindowPadding, 0, width, 48);
-            setupHeading = AddLabel(setupCard, "", 16, 8, width - 200, 16, Sc.Body(true), Theme.Fg);
-            setupDetail = AddLabel(setupCard, "", 16, 24, width - 200, 16, Sc.Small(), Theme.Muted);
-            var run = Place(setupCard, new FlatButton { Text = "Run setup wizard", Style = FlatButton.Kind.Primary, Font = Sc.Body(true) },
-                width - 16 - 152, 8, 152, 32);
-            run.Click += delegate { OpenSetup(); };
-        }
-
-        void UpdateSetupCard(List<DisplayTarget> displays)
-        {
-            var screens = Settings.Tv.Screens;
-            bool empty = screens.Count == 0;
-            // Prefer the HDMI screens if the TV profile also contains a desk display.
-            var hdmi = screens.Where(s => ScreenConnection(s.Name) == "HDMI").ToList();
-            var external = screens.Where(s => ScreenConnection(s.Name) != "Built-in" && ScreenConnection(s.Name) != "LVDS").ToList();
-            var targets = hdmi.Count > 0 ? hdmi : external.Count > 0 ? external : screens;
-            bool disconnected = !empty && displays != null && !targets.Any(s => displays.Any(d => d.Key == s.Key));
-            setupHeading.Text = empty ? "TV profile is empty" : disconnected ? "TV not connected" : "";
-            setupDetail.Text = empty ? "Choose the screens and sound for TV mode."
-                : disconnected ? "Turn on or connect your TV, then run setup." : "";
-            setupCard.AccessibleName = setupHeading.Text;
-            setupCard.Visible = setupHeading.Text.Length > 0;
+            if (showingApps == show) return;
+            showingApps = show;
+            editorViewport.AutoScrollPosition = Point.Empty;
+            LayoutMain();
         }
 
         void LayoutMain()
         {
-            LayoutProfile(pcUi);
-            LayoutProfile(tvUi);
+            if (editor == null) return;
+            var work = (IsHandleCreated ? Screen.FromHandle(Handle) : Screen.PrimaryScreen).WorkingArea;
+            int padding = Sc.S(WindowPadding);
+            editor.Header.Top = (tabs.Count > visibleTabs ? profileScroll.Bottom : profileViewport.Bottom) + Sc.S(15);
+            int contentTop = editor.Header.Bottom + Sc.S(CardGap);
+            int available = Math.Max(Sc.S(90), work.Height - (Height - ClientSize.Height) - contentTop - padding - Sc.S(8));
+            int bodyHeight = editor.Body.Height;
 
-            int appsTop = Math.Max(pcUi.Box.Bottom, tvUi.Box.Bottom) + Sc.S(CardGap);
-            setupCard.Top = appsTop;
-            if (setupHeading.Text.Length > 0) appsTop = setupCard.Bottom + Sc.S(CardGap);
-            int appCount = Settings.TvApps.Count;
-            float headH = appCount > 0 ? 72 : 48;
-            float footH = appCount > 0 ? 12 : 8;
-            var workArea = (IsHandleCreated ? Screen.FromHandle(Handle) : Screen.PrimaryScreen).WorkingArea;
-            float room = (workArea.Height - (Height - ClientSize.Height) - appsTop) / Sc.F - headH - footH - WindowPadding;
-            int visible = Math.Max(1, Math.Min(Math.Min(appCount, MaxVisibleApps), (int)(room / AppRowH)));
-            bool rebuildAppCard = appCard == null || appCardVisibleRows != visible;
-            bool restoreAppFocus = rebuildAppCard && appCard != null && appCard.ContainsFocus;
-            int focusedApp = -1;
-            string focusedAction = null;
-            if (rebuildAppCard)
+            editor.Body.Visible = !showingApps;
+            if (editor.AppsTab != null)
             {
-                if (appCard != null)
-                {
-                    if (restoreAppFocus)
-                    {
-                        var row = appRows.Controls.Cast<Control>().FirstOrDefault(c => c.ContainsFocus);
-                        if (row != null)
-                        {
-                            focusedApp = appRows.Controls.IndexOf(row);
-                            var action = row.Controls.Cast<Control>().FirstOrDefault(c => c.Focused);
-                            if (action != null) focusedAction = action.Name;
-                        }
-                    }
-                    appCard.Dispose();
-                }
-                float rowsHeight = appCount > 0 ? visible * AppRowH : 24;
-                appCard = BuildAppCard(WindowPadding, W - 2 * WindowPadding, headH, rowsHeight, footH, visible);
-                appCardVisibleRows = visible;
+                editor.DisplaysTab.Style = showingApps ? FlatButton.Kind.Secondary : FlatButton.Kind.Primary;
+                editor.DisplaysTab.Invalidate();
+                editor.AppsTab.Style = showingApps ? FlatButton.Kind.Primary : FlatButton.Kind.Secondary;
+                editor.AppsTab.Text = "Apps (" + Settings.TvApps.Count + ")";
+                editor.AppsTab.Invalidate();
             }
-            appCard.Top = appsTop;
-            ClientSize = new Size(Sc.S(W), appCard.Bottom + Sc.S(WindowPadding));
+            if (showingApps)
+            {
+                int appCount = Settings.TvApps.Count;
+                float headH = appCount > 0 ? 72 : 48, footH = appCount > 0 ? 12 : 8;
+                int visible = Math.Max(1, Math.Min(Math.Min(appCount, MaxVisibleApps), (int)((available / Sc.F - headH - footH) / AppRowH)));
+                if (appCard == null || appCardVisibleRows != visible)
+                {
+                    if (appCard != null) appCard.Dispose();
+                    float rowsHeight = appCount > 0 ? visible * AppRowH : 48;
+                    appCard = BuildAppCard(0, windowWidth - 2 * WindowPadding, headH, rowsHeight, footH, visible);
+                    appCardVisibleRows = visible;
+                }
+                appCard.Visible = true;
+                bodyHeight = appCard.Height;
+            }
+            else if (appCard != null) appCard.Visible = false;
+
+            editorViewport.Top = contentTop;
+            editorViewport.Height = Math.Min(available, bodyHeight);
+            editorViewport.AutoScrollMinSize = new Size(0, bodyHeight);
+            ClientSize = new Size(Sc.S(windowWidth), editorViewport.Bottom + padding);
             statusToast.Present(statusText, statusError, ClientSize);
-            if (restoreAppFocus) FocusAppAction(focusedApp, focusedAction);
             KeepOnScreen();
         }
 
@@ -276,22 +574,23 @@ namespace TVMode
         // Two switch columns on every app row, under headings at the top of the list.
         const float SwitchColW = 108, RowButtonW = 24;
 
-        /// <summary>X (in row coordinates) where a switch column starts: 0 = "Open in TV mode", 1 = "Close in PC mode".</summary>
+        /// <summary>X (in row coordinates) where a switch column starts: 0 = "Open in Profile 2", 1 = "Close in Profile 1".</summary>
         static float SwitchColX(float rowWidth, int column)
         {
             float buttons = RowButtonW * 2 + 8;
             return rowWidth - 12 - buttons - 8 - SwitchColW * (2 - column);
         }
 
-        /// <summary>"Apps for TV mode": one row per app with two labeled switches.</summary>
+        /// <summary>"Apps for Profile 2": one row per app with two labeled switches.</summary>
         Card BuildAppCard(float x, float w, float headH, float rowsHeight, float footH, int visible)
         {
             var apps = Settings.TvApps;
-            var card = Place(this, new Card { Radius = 12 * Sc.F, AccessibleName = "Apps for TV mode", AccessibleRole = AccessibleRole.Grouping },
+            string title = "Apps for " + Modes.Name(Mode.TV);
+            var card = Place(editorViewport, new Card { Radius = 12 * Sc.F, AccessibleName = title, AccessibleRole = AccessibleRole.Grouping },
                 x, 0, w, headH + rowsHeight + footH);
             float iw = w - 32;
 
-            AddLabel(card, "Apps for TV mode", 16, 16, iw - 140, 24, Sc.Body(true), Theme.Fg);
+            AddLabel(card, title, 16, 16, iw - 140, 24, Sc.Body(true), Theme.Fg);
             addAppButton = Place(card, new FlatButton { Text = "Add app", Glyph = "", GlyphFont = Sc.Icons(12), Font = Sc.Body(true) },
                 w - 16 - 116, 12, 116, 32);
             addAppButton.Click += (sender, e) => ShowAddMenu((Control)sender);
@@ -304,7 +603,7 @@ namespace TVMode
 
             if (apps.Count == 0)
             {
-                AddLabel(rows, "No apps yet. Add one, like Steam Big Picture or a media player.", 8, 0, w - 32, rowsHeight,
+                AddLabel(rows, "Add the apps you want to open when switching to this profile.", 8, 0, w - 32, rowsHeight,
                     Sc.Body(), Theme.Muted, ContentAlignment.MiddleLeft);
             }
             float rowW = w - 16 - (scroll ? SystemInformation.VerticalScrollBarWidth / Sc.F : 0);
@@ -316,8 +615,8 @@ namespace TVMode
                 float rw = rowW - 16, offset = 16;
                 var headFont = Sc.Small(true);
                 AddLabel(card, "APP", offset + 12, 48, 120, 16, headFont, Theme.Muted);
-                AddLabel(card, "OPEN IN TV MODE", offset + SwitchColX(rw, 0), 48, SwitchColW, 16, headFont, Theme.Muted, ContentAlignment.TopCenter);
-                AddLabel(card, "CLOSE IN PC MODE", offset + SwitchColX(rw, 1), 48, SwitchColW, 16, headFont, Theme.Muted, ContentAlignment.TopCenter);
+                AddLabel(card, "OPEN ON SWITCH", offset + SwitchColX(rw, 0), 48, SwitchColW, 16, headFont, Theme.Muted, ContentAlignment.TopCenter);
+                AddLabel(card, "CLOSE ON RETURN", offset + SwitchColX(rw, 1), 48, SwitchColW, 16, headFont, Theme.Muted, ContentAlignment.TopCenter);
             }
             return card;
         }
@@ -325,6 +624,7 @@ namespace TVMode
         void BuildAppRow(Card rows, TvApp app, float top, float w)
         {
             string name = AppLauncher.NameOf(app);
+            string openProfile = Modes.Name(Mode.TV), closeProfile = Modes.Name(Mode.PC);
             float rw = w - 16;
             var row = Place(rows, new Card { Fill = Theme.Inset, BackColor = Theme.Card, Radius = 8 * Sc.F,
                 AccessibleName = name, AccessibleRole = AccessibleRole.Grouping }, 8, top + 4, rw, AppRowH - 8);
@@ -339,17 +639,18 @@ namespace TVMode
             var title = AddLabel(row, name, textX, 2, textW, 20, Sc.Body(true), Theme.Fg);
             var summary = AddLabel(row, "", textX, 21, textW, 18, Sc.Small(), Theme.Muted);
 
-            // Column 1: does this app open automatically in TV mode? (It stays in the list either way.)
-            var open = Place(row, new Toggle { Name = "openApp", Surface = Theme.Inset, AccessibleName = "Open " + name + " in TV mode" },
+            // Column 1: does this app open automatically in Profile 2? (It stays in the list either way.)
+            var open = Place(row, new Toggle { Name = "openApp", Surface = Theme.Inset, AccessibleName = "Open " + name + " in " + openProfile },
                 SwitchColX(rw, 0) + (SwitchColW - switchW) / 2, 8, switchW, 24);
             open.SetQuietly(app.OpenInTv);
-            new ToolTip().SetToolTip(open, "On: " + name + " opens automatically when you switch to TV mode.\nOff: it stays in the list but doesn't open.");
+            var tips = new ToolTip();
+            row.Disposed += delegate { tips.Dispose(); };
+            tips.SetToolTip(open, "Opens automatically when switching to " + openProfile + ".");
 
-            // Column 2: close it again when going back to PC mode?
-            var close = Place(row, new Toggle { Name = "closeApp", Surface = Theme.Inset, AccessibleName = "Close " + name + " in PC mode" },
+            // Column 2: close it again when going back to Profile 1?
+            var close = Place(row, new Toggle { Name = "closeApp", Surface = Theme.Inset, AccessibleName = "Close " + name + " in " + closeProfile },
                 SwitchColX(rw, 1) + (SwitchColW - switchW) / 2, 8, switchW, 24);
             close.SetQuietly(canClose && app.CloseOnPc);
-            var closeTip = new ToolTip();
 
             Image faded = null;
             row.Disposed += delegate { if (faded != null) faded.Dispose(); };
@@ -363,40 +664,54 @@ namespace TVMode
 
                 // Closing only matters for an app that opens, and only some apps can be closed.
                 close.Enabled = canClose && app.OpenInTv;
-                closeTip.SetToolTip(close,
+                tips.SetToolTip(close,
                     !canClose ? "Store apps and web links can't be closed automatically - close it yourself."
-                    : !app.OpenInTv ? "Turn on \"Open in TV mode\" first."
-                    : AppLauncher.IsSteam(app.Path) ? "On: leaves Big Picture when you go back to PC mode (and quits Steam if TV mode started it).\nOff: Big Picture stays open."
-                    : "On: closes " + name + " when you go back to PC mode (only the copy TV mode opened).\nOff: it stays open.");
+                    : !app.OpenInTv ? "Turn on the opening switch first."
+                    : AppLauncher.IsSteam(app.Path) ? "On: leaves Big Picture when you go back to " + closeProfile + " (and quits Steam if Display Switcher started it).\nOff: Big Picture stays open."
+                    : "On: closes " + name + " when you go back to " + closeProfile + " (only the copy Display Switcher opened).\nOff: it stays open.");
             };
             showState();
 
             open.CheckedChanged += delegate
             {
+                bool before = app.OpenInTv;
                 app.OpenInTv = open.Checked;
-                SaveQuietly();
+                if (!SaveQuietly())
+                {
+                    app.OpenInTv = before;
+                    open.SetQuietly(before);
+                    return;
+                }
+                DismissStatus();
                 showState();
-                SetStatus(app.OpenInTv ? name + " will open in TV mode." : name + " won't open in TV mode. It stays in the list - switch it back on any time.", false);
+                SetStatus(app.OpenInTv ? name + " will open in " + openProfile + "." : name + " won't open in " + openProfile + ". It stays in the list.", false);
             };
             close.CheckedChanged += delegate
             {
+                bool before = app.CloseOnPc;
                 app.CloseOnPc = close.Checked;
-                SaveQuietly();
+                if (!SaveQuietly())
+                {
+                    app.CloseOnPc = before;
+                    close.SetQuietly(before);
+                    return;
+                }
+                DismissStatus();
                 showState();
-                SetStatus(close.Checked ? name + " will close when you go back to PC mode." : name + " will stay open in PC mode.", false);
+                SetStatus(close.Checked ? name + " will close when you go back to " + closeProfile + "." : name + " will stay open in " + closeProfile + ".", false);
             };
 
             var options = Place(row, new FlatButton { Name = "appOptions", Style = FlatButton.Kind.Icon, Glyph = "", GlyphFont = Sc.Icons(13),
                 Text = "Start options", AccessibleName = "Start options for " + name },
                 rw - 12 - btnW * 2 - 8, 8, btnW, 24);
             options.Click += delegate { EditAppOptions(app); };
-            new ToolTip().SetToolTip(options, string.IsNullOrEmpty(app.Args) ? "Start options" : "Start options: " + app.Args);
+            tips.SetToolTip(options, string.IsNullOrEmpty(app.Args) ? "Start options" : "Start options: " + app.Args);
 
             var remove = Place(row, new FlatButton { Name = "removeApp", Style = FlatButton.Kind.Icon, Glyph = "", GlyphFont = Sc.Icons(12),
                 Text = "Remove " + name },
                 rw - 12 - btnW, 8, btnW, 24);
             remove.Click += delegate { BeginInvoke((MethodInvoker)delegate { RemoveApp(app); }); };
-            new ToolTip().SetToolTip(remove, "Remove from the list");
+            tips.SetToolTip(remove, "Remove from the list");
 
             foreach (var action in new Control[] { open, close, options, remove })
                 action.Enter += delegate { rows.ScrollControlIntoView(row); };
@@ -427,10 +742,11 @@ namespace TVMode
         static string Summary(TvApp app, bool canClose)
         {
             // Kept short so it fits beside the switches; the column headings carry the rest.
-            if (!app.OpenInTv) return "Won't open in TV mode";
-            if (!canClose) return "Opens in TV mode · you close it";
-            if (!app.CloseOnPc) return "Opens in TV mode · stays open";
-            return "Opens in TV mode · closes in PC mode";
+            string openProfile = Modes.Name(Mode.TV);
+            if (!app.OpenInTv) return "Won't open in " + openProfile;
+            if (!canClose) return "Opens in " + openProfile + " · you close it";
+            if (!app.CloseOnPc) return "Opens in " + openProfile + " · stays open";
+            return "Opens in " + openProfile + " · closes in " + Modes.Name(Mode.PC);
         }
 
         void ShowAddMenu(Control anchor)
@@ -469,35 +785,48 @@ namespace TVMode
                 SetStatus(c.Name + " is already in the list.", false);
                 return;
             }
-            Settings.TvApps.Add(new TvApp { Name = c.Name, Path = c.Path, Args = c.Args ?? "", CloseOnPc = AppLauncher.CanClose(c.Path) });
-            SaveQuietly();
+            var app = new TvApp { Name = c.Name, Path = c.Path, Args = c.Args ?? "", CloseOnPc = AppLauncher.CanClose(c.Path) };
+            Settings.TvApps.Add(app);
+            if (!SaveQuietly()) { Settings.TvApps.Remove(app); return; }
+            DismissStatus();
             RebuildAppCard(-1, null);
-            SetStatus("TV mode will open " + c.Name + ".", false);
+            SetStatus(Modes.Name(Mode.TV) + " will open " + c.Name + ".", false);
         }
 
         void RemoveApp(TvApp app)
         {
             int index = Settings.TvApps.IndexOf(app);
-            Settings.TvApps.Remove(app);
-            SaveQuietly();
+            if (index < 0) return;
+            Settings.TvApps.RemoveAt(index);
+            if (!SaveQuietly()) { Settings.TvApps.Insert(index, app); return; }
+            DismissStatus();
             RebuildAppCard(Math.Min(index, Settings.TvApps.Count - 1), "openApp");
             SetStatus("Removed " + AppLauncher.NameOf(app) + ".", false);
         }
 
         void EditAppOptions(TvApp app)
         {
+            string previousArgs = app.Args;
+            bool previousPrimary = app.WaitForPrimary, previousAudio = app.WaitForAudio;
             using (var dialog = new AppStartOptions(UiNative.DpiOf(Handle), app))
                 if (dialog.ShowDialog(this) != DialogResult.OK) return;
-            SaveQuietly();
+            if (!SaveQuietly())
+            {
+                app.Args = previousArgs;
+                app.WaitForPrimary = previousPrimary;
+                app.WaitForAudio = previousAudio;
+                return;
+            }
+            DismissStatus();
             RebuildAppCard(Settings.TvApps.IndexOf(app), "appOptions");
         }
 
         void RebuildAppCard(int index, string action)
         {
-            appCard.Dispose();
+            if (appCard != null) appCard.Dispose();
             appCard = null;
             LayoutMain();
-            FocusAppAction(index, action);
+            if (showingApps) FocusAppAction(index, action);
         }
 
         void FocusAppAction(int index, string action)
@@ -514,6 +843,8 @@ namespace TVMode
             var area = Screen.FromHandle(Handle).WorkingArea;
             int top = Math.Max(area.Top, Math.Min(Top, area.Bottom - Height));
             if (top != Top) Top = top;
+            int left = Math.Max(area.Left, Math.Min(Left, area.Right - Width));
+            if (left != Left) Left = left;
         }
 
         // ---------------- tray
@@ -523,11 +854,13 @@ namespace TVMode
             trayMenu = new ContextMenuStrip { Renderer = new ThemedMenuRenderer(), ShowImageMargin = true };
             var scale = new Scaler(Native.PrimaryDpi());
             trayMenu.Font = scale.Body();
-            trayPc = new ToolStripMenuItem("PC mode", null, delegate { DoSwitch(Mode.PC); });
-            trayTv = new ToolStripMenuItem("TV mode", null, delegate { DoSwitch(Mode.TV); });
+            trayPc = new ToolStripMenuItem(null, null, delegate { DoSwitch(Mode.PC); });
+            trayTv = new ToolStripMenuItem(null, null, delegate { DoSwitch(Mode.TV); });
             trayMenu.Items.Add(trayPc);
             trayMenu.Items.Add(trayTv);
-            trayMenu.Items.Add("TV mode without apps", null, delegate { DoSwitch(Mode.TV, false); });
+            var more = new ToolStripMenuItem("Additional profiles");
+            trayMenu.Items.Add(more);
+            var withoutApps = trayMenu.Items.Add("", null, delegate { DoSwitch(Mode.TV, false); });
             trayMenu.Items.Add(new ToolStripSeparator());
             trayMenu.Items.Add("Open " + Program.AppName, null, delegate { ShowWindow(); });
             trayMenu.Items.Add("Settings...", null, delegate { ShowWindow(); OpenSettings(); });
@@ -536,8 +869,31 @@ namespace TVMode
             foreach (ToolStripItem it in trayMenu.Items) it.Padding = new Padding(scale.S(4));
             trayMenu.Opening += delegate
             {
+                trayPc.Text = Modes.Name(Mode.PC).Replace("&", "&&");
+                trayTv.Text = Modes.Name(Mode.TV).Replace("&", "&&");
+                withoutApps.Text = trayTv.Text + " without apps";
                 trayPc.Checked = currentMode == Mode.PC;
                 trayTv.Checked = currentMode == Mode.TV;
+                trayPc.ShortcutKeyDisplayString = Settings.FormatHotkey(Settings.Pc.HotkeyMods, Settings.Pc.HotkeyKey);
+                trayTv.ShortcutKeyDisplayString = Settings.FormatHotkey(Settings.Tv.HotkeyMods, Settings.Tv.HotkeyKey);
+                while (more.DropDownItems.Count > 0)
+                {
+                    var item = more.DropDownItems[0];
+                    more.DropDownItems.RemoveAt(0);
+                    item.Dispose();
+                }
+                more.Available = Settings.HasAdditionalProfiles;
+                foreach (var mode in Settings.ProfileModes.Where(mode => (int)mode > 2))
+                {
+                    var profile = Settings.For(mode);
+                    var item = new ToolStripMenuItem(Modes.Name(mode).Replace("&", "&&"))
+                    {
+                        Checked = currentMode == mode,
+                        ShortcutKeyDisplayString = Settings.FormatHotkey(profile.HotkeyMods, profile.HotkeyKey)
+                    };
+                    item.Click += delegate { DoSwitch(mode); };
+                    more.DropDownItems.Add(item);
+                }
             };
 
             tray = new NotifyIcon { Icon = trayIcon, Text = Program.AppName, Visible = true, ContextMenuStrip = trayMenu };
@@ -559,8 +915,7 @@ namespace TVMode
         protected override void OnHandleCreated(EventArgs e)
         {
             base.OnHandleCreated(e);
-            if (!RegisterToggleHotkey())
-                SetStatus("The hotkey " + Settings.HotkeyText + " is already used by another app. Pick another one in Settings.", true);
+            RegisterHotkeys();
             if (startCommand != null)
             {
                 string cmd = startCommand;
@@ -569,18 +924,30 @@ namespace TVMode
             }
         }
 
+        protected override void OnHandleDestroyed(EventArgs e)
+        {
+            UnregisterHotkeys();
+            base.OnHandleDestroyed(e);
+        }
+
+        protected override void Dispose(bool disposing)
+        {
+            if (disposing) profileScrollTimer.Dispose();
+            base.Dispose(disposing);
+        }
+
         /// <summary>Runs a switch asked for by a desktop shortcut, exactly as the hotkey or buttons would.</summary>
         void RunCommand(string cmd)
         {
             if (cmd == null) return;
             if (setupOpen) { SetStatus("Finish or close the setup wizard before switching modes.", true); return; }
-            Mode mode = cmd == "pc" ? Mode.PC : cmd == "toggle" ? Mode.Unknown : Mode.TV;
-            if (mode == Mode.Unknown)
+            int code = Program.CommandCode(cmd);
+            try { DoSwitch(Program.ResolveSwitch(code), code != 3); }
+            catch (Exception ex)
             {
-                mode = Mode.TV;
-                try { mode = Modes.Opposite(); } catch { }
+                SetStatus(ex.Message, true);
+                Osd.ShowMessage(Mode.Unknown, "Couldn't switch", ex.Message, true);
             }
-            DoSwitch(mode, cmd != "tv-no-apps");
         }
 
         protected override void OnShown(EventArgs e)
@@ -591,11 +958,17 @@ namespace TVMode
 
         protected override void WndProc(ref Message m)
         {
-            if (m.Msg == Native.WM_HOTKEY && m.WParam.ToInt32() == HOTKEY_TOGGLE)
+            Mode destination;
+            if (m.Msg == Native.WM_HOTKEY && registeredHotkeys.TryGetValue(m.WParam.ToInt32(), out destination))
             {
-                Mode target = Mode.TV;
-                try { target = Modes.Opposite(); } catch { }
-                DoSwitch(target);
+                if (pendingConfirmation != null && (destination == Mode.Unknown || destination == osdMode))
+                {
+                    Osd.Dismiss();
+                    pendingConfirmation.Keep();
+                }
+                else if (destination == Mode.Unknown) RunCommand("toggle");
+                else DoSwitch(destination);
+                return;
             }
             else if (m.Msg == Program.ShowWindowMessage && Program.ShowWindowMessage != 0)
             {
@@ -628,12 +1001,12 @@ namespace TVMode
                 {
                     trayHintShown = true;
                     tray.ShowBalloonTip(3000, Program.AppName + " is still running",
-                        "Press " + Settings.HotkeyText + " any time to switch between PC and TV mode.", ToolTipIcon.Info);
+                        "Press " + Settings.HotkeyText + " any time to switch between profiles.", ToolTipIcon.Info);
                 }
                 return;
             }
             SystemEvents.DisplaySettingsChanged -= OnDisplaySettingsChanged;
-            UnregisterToggleHotkey();
+            UnregisterHotkeys();
             tray.Visible = false;
             tray.Dispose();
             base.OnFormClosing(e);
@@ -653,35 +1026,88 @@ namespace TVMode
             RefreshAll();
         }
 
-        // ---------------- hotkey (also used by the settings dialog)
+        // ---------------- hotkeys
 
-        public bool RegisterToggleHotkey()
+        void RegisterHotkeys()
         {
-            UnregisterToggleHotkey();
-            hotkeyRegistered = Native.RegisterHotKey(Handle, HOTKEY_TOGGLE, Settings.HotkeyMods | Native.MOD_NOREPEAT, Settings.HotkeyKey);
-            return hotkeyRegistered;
+            if (!IsHandleCreated || recordingHotkey || exiting) return;
+            var unavailable = new List<string>();
+            if (!RegisterHotkey(HOTKEY_TOGGLE, Mode.Unknown, Settings.HotkeyMods, Settings.HotkeyKey))
+                unavailable.Add("switch hotkey");
+            int id = FIRST_PROFILE_HOTKEY;
+            foreach (var mode in Settings.ProfileModes)
+            {
+                var profile = Settings.For(mode);
+                if (profile.HotkeyKey == 0) continue;
+                if (!RegisterHotkey(id++, mode, profile.HotkeyMods, profile.HotkeyKey))
+                    unavailable.Add(Modes.Name(mode));
+            }
+            if (unavailable.Count > 0)
+                SetStatus("Couldn't register the hotkey for " + string.Join(", ", unavailable) + ". Choose another combination.", true);
         }
 
-        public void UnregisterToggleHotkey()
+        bool RegisterHotkey(int id, Mode mode, uint mods, uint key)
         {
-            if (hotkeyRegistered) Native.UnregisterHotKey(Handle, HOTKEY_TOGGLE);
-            hotkeyRegistered = false;
+            if (id > 0xBFFF || !Native.RegisterHotKey(Handle, id, mods | Native.MOD_NOREPEAT, key)) return false;
+            registeredHotkeys.Add(id, mode);
+            return true;
         }
 
-        /// <summary>Tries a new hotkey; keeps the old one if the new one is taken. Returns an error message or null.</summary>
-        public string TryChangeHotkey(uint mods, Keys key)
+        void UnregisterHotkeys()
         {
-            bool isFKey = key >= Keys.F1 && key <= Keys.F24;
-            if ((mods & (Native.MOD_CONTROL | Native.MOD_ALT)) == 0 && !isFKey)
-                return "Use Ctrl and/or Alt together with a key (an F-key on its own also works).";
-            if (!Native.RegisterHotKey(Handle, 99, mods | Native.MOD_NOREPEAT, (uint)key))
-                return "That combination is already used by another app. Try another one.";
-            Native.UnregisterHotKey(Handle, 99);
-            Settings.HotkeyMods = mods;
-            Settings.HotkeyKey = (uint)key;
-            SaveQuietly();
-            RegisterToggleHotkey();
-            UpdateModeIndicators(null);
+            if (IsHandleCreated)
+                foreach (int id in registeredHotkeys.Keys) Native.UnregisterHotKey(Handle, id);
+            registeredHotkeys.Clear();
+        }
+
+        public void SetHotkeyRecording(bool recording)
+        {
+            if (recordingHotkey == recording) return;
+            recordingHotkey = recording;
+            if (recording) UnregisterHotkeys();
+            else RegisterHotkeys();
+        }
+
+        /// <summary>During recording, test the new combination before saving it. None removes a direct shortcut.</summary>
+        public string TryChangeHotkey(Mode mode, uint mods, Keys key)
+        {
+            bool cycle = mode == Mode.Unknown;
+            var profile = cycle ? null : Settings.For(mode);
+            uint oldMods = cycle ? Settings.HotkeyMods : profile.HotkeyMods;
+            uint oldKey = cycle ? Settings.HotkeyKey : profile.HotkeyKey;
+            if (key != Keys.None)
+            {
+                bool isFKey = key >= Keys.F1 && key <= Keys.F24;
+                if ((mods & (Native.MOD_CONTROL | Native.MOD_ALT)) == 0 && !isFKey)
+                    return "Use Ctrl or Alt with a key, or use an F-key.";
+                if (!cycle && Settings.HotkeyMods == mods && Settings.HotkeyKey == (uint)key)
+                    return "That combination is already assigned to the cycle hotkey.";
+                foreach (var otherMode in Settings.ProfileModes.Where(value => value != mode))
+                {
+                    var other = Settings.For(otherMode);
+                    if (other.HotkeyMods == mods && other.HotkeyKey == (uint)key)
+                        return "That combination is already assigned to " + Modes.Name(otherMode) + ".";
+                }
+                if (!Native.RegisterHotKey(Handle, HOTKEY_TEST, mods | Native.MOD_NOREPEAT, (uint)key))
+                    return "That combination is unavailable. Try another one.";
+                Native.UnregisterHotKey(Handle, HOTKEY_TEST);
+            }
+
+            if (cycle) { Settings.HotkeyMods = mods; Settings.HotkeyKey = (uint)key; }
+            else { profile.HotkeyMods = mods; profile.HotkeyKey = (uint)key; }
+            try { Settings.Save(); }
+            catch (Exception ex)
+            {
+                if (cycle) { Settings.HotkeyMods = oldMods; Settings.HotkeyKey = oldKey; }
+                else { profile.HotkeyMods = oldMods; profile.HotkeyKey = oldKey; }
+                return "Couldn't save the hotkey: " + ex.Message;
+            }
+            if (!recordingHotkey)
+            {
+                UnregisterHotkeys();
+                RegisterHotkeys();
+            }
+            UpdateModeIndicators();
             return null;
         }
 
@@ -689,7 +1115,7 @@ namespace TVMode
         {
             if (settingsDialog != null && !settingsDialog.IsDisposed) { settingsDialog.Activate(); return; }
             settingsDialog = new SettingsDialog(this, UiNative.DpiOf(Handle));
-            settingsDialog.FormClosed += delegate { settingsDialog = null; RegisterToggleHotkey(); UpdateModeIndicators(null); };
+            settingsDialog.FormClosed += delegate { settingsDialog = null; };
             settingsDialog.Show(this);
         }
 
@@ -726,8 +1152,8 @@ namespace TVMode
 
         // ---------------- switching
 
-        /// <summary>The setup from before the last switch to TV mode, while "Keep this setup?" is waiting for an answer.</summary>
-        PreviousSetup pendingRevert;
+        /// <summary>The setup to restore if the display change isn't confirmed.</summary>
+        Osd.Confirm pendingConfirmation;
 
         void DoSwitch(Mode mode, bool launchApps = true)
         {
@@ -737,24 +1163,23 @@ namespace TVMode
                 SetStatus("Another mode switch is in progress.", true);
                 return;
             }
-            // Switching again while "Keep this setup?" is up counts as an answer: keep, then switch.
-            Osd.Dismiss();
-            pendingRevert = null;
-            string title = Modes.Name(mode) + " MODE";
+            string title = Modes.Name(mode).ToUpperInvariant();
             try
             {
-                SetStatus("Switching to " + Modes.Name(mode) + " mode...", false);
+                SetStatus("Switching to " + Modes.Name(mode) + "...", false);
                 statusToast.Update();
 
-                // Safety net: remember the current setup so it can come back if the TV shows no picture.
+                // Additional profiles use the same confirmation as Profile 2.
                 PreviousSetup before = null;
-                if (mode == Mode.TV && Settings.ConfirmTvSwitch && currentMode != Mode.TV)
+                if (mode != Mode.PC && Settings.ConfirmTvSwitch && currentMode != mode)
                     before = PreviousSetup.Capture();
 
                 string refreshNote;
                 bool usedLayout = Modes.Switch(mode, out refreshNote);
+                Osd.Dismiss();
+                pendingConfirmation = null;
                 switchVersion++;
-                string prefix = "Switched to " + Modes.Name(mode) + " mode" + (usedLayout ? " (saved layout)" : "") + ". "
+                string prefix = "Switched to " + Modes.Name(mode) + (usedLayout ? " (saved layout)" : "") + ". "
                     + (refreshNote != null ? refreshNote + ". " : "");
                 SetStatus(prefix, false);
 
@@ -769,27 +1194,27 @@ namespace TVMode
                 Osd.Confirm question = null;
                 if (before != null)
                 {
-                    pendingRevert = before;
                     question = new Osd.Confirm
                     {
                         Keep = delegate
                         {
-                            if (pendingRevert != before) return;
-                            pendingRevert = null;
-                            SetStatus("Kept TV mode.", false);
+                            if (pendingConfirmation != question) return;
+                            pendingConfirmation = null;
+                            SetStatus("Kept " + Modes.Name(mode) + ".", false);
                             if (openApps) RunAppsInBackground(true);
                         },
                         Revert = delegate
                         {
-                            if (pendingRevert != before) return;
-                            pendingRevert = null;
+                            if (pendingConfirmation != question) return;
+                            pendingConfirmation = null;
                             RevertSwitch(before);
                         }
                     };
+                    pendingConfirmation = question;
                 }
 
                 // Screens go blank for a moment during the switch; show the message once they're back.
-                ShowOsdSoon(mode, title, usedLayout ? "Saved layout restored" : "", question);
+                ShowOsdSoon(mode, title, refreshNote ?? (usedLayout ? "Saved layout restored" : ""), question);
                 if (!launchApps) SetOsdLine(1, "App launches skipped", false);
                 if (audio)
                 {
@@ -812,7 +1237,7 @@ namespace TVMode
             {
                 bool refused = ex is DisplayManager.SwitchRefusedException;
                 SetStatus(ex.Message + (refused ? " Details: " + SwitchLog.FilePath : ""), true);
-                Osd.ShowMessage(Mode.Unknown, "Couldn't switch", ex.Message, true);
+                if (pendingConfirmation == null) Osd.ShowMessage(Mode.Unknown, "Couldn't switch", ex.Message, true);
             }
             finally { SetupSession.Exit(); }
             RefreshAll();
@@ -848,12 +1273,12 @@ namespace TVMode
                 osdDelay.Stop();
                 osdDelay.Dispose();
                 osdDelay = null;
-                Osd.ShowMessage(osdMode, osdTitle, OsdDetail(), osdError, question);
+                Osd.ShowMessage(osdMode, osdTitle, OsdDetail(), osdError, pendingConfirmation == question ? question : null);
             };
             osdDelay.Start();
         }
 
-        /// <summary>"Go back" (or no answer): restores the screens, sound and mode from before the switch to TV mode.</summary>
+        /// <summary>"Go back" (or no answer): restores the previous screens, sound and mode.</summary>
         void RevertSwitch(PreviousSetup before)
         {
             if (!SetupSession.TryEnter())
@@ -865,7 +1290,8 @@ namespace TVMode
             {
                 switchVersion++; // stops a TV sound switch that's still waiting in the background
                 string warning = before.Restore();
-                Settings.LastMode = before.LastMode;
+                Settings.LastMode = before.LastProfile != null && Settings.FindProfile(before.LastMode) == before.LastProfile
+                    ? before.LastMode : Mode.Unknown;
                 SaveQuietly();
                 if (Settings.LaptopRefreshFollowsPower)
                 {
@@ -873,7 +1299,7 @@ namespace TVMode
                 }
                 string msg = "Your previous screens are back." + (warning != null ? " " + warning : "");
                 SetStatus(msg, warning != null);
-                Osd.ShowMessage(before.LastMode == Mode.PC ? Mode.PC : Mode.Unknown, "Went back", msg, warning != null);
+                Osd.ShowMessage(Settings.LastMode, "Went back", msg, warning != null);
             }
             catch (Exception ex)
             {
@@ -1007,10 +1433,14 @@ namespace TVMode
             statusToast.Present(statusText, statusError, ClientSize);
         }
 
-        void SaveQuietly()
+        bool SaveQuietly()
         {
-            try { Settings.Save(); }
-            catch (Exception ex) { SetStatus("Couldn't save settings: " + ex.Message, true); }
+            try { Settings.Save(); return true; }
+            catch (Exception ex)
+            {
+                SetStatus("Couldn't save settings: " + ex.Message, true);
+                return false;
+            }
         }
 
         // ---------------- profile editing
@@ -1018,19 +1448,27 @@ namespace TVMode
         void SaveScreens(ProfileUi ui)
         {
             var p = Settings.For(ui.Mode);
+            var previousScreens = p.Screens;
+            var previousLayout = p.Layout;
+            var previousPositions = p.Positions;
             p.Screens = ui.Screens.Rows.Where(r => r.Checked).Select(r => new ScreenRef { Key = r.Key, Name = r.SaveName }).ToList();
             // A saved layout only makes sense for the exact screens it was saved with.
             bool layoutDropped = p.Layout != null && !p.Layout.Keys.SetEquals(p.Keys);
             if (layoutDropped) p.Layout = null;
-            SaveQuietly();
-
-            if (p.Screens.Count == 0)
-                SetStatus("The " + Modes.Name(ui.Mode) + " profile has no screens - tick at least one.", true);
-            else
-                SetStatus(Modes.Name(ui.Mode) + " profile: " + string.Join(", ", p.Screens.Select(s => ShortName(s.Name)))
-                    + (layoutDropped ? ". The saved layout was cleared because the screens changed." : ""), false);
+            bool positionsDropped = p.Positions.Count > 0 && !p.Keys.SetEquals(p.Positions.Keys);
+            if (positionsDropped) p.Positions = new Dictionary<string, Rectangle>();
+            if (!SaveQuietly())
+            {
+                p.Screens = previousScreens;
+                p.Layout = previousLayout;
+                p.Positions = previousPositions;
+                FillScreens(ui, displays ?? new List<DisplayTarget>());
+                return;
+            }
+            DismissStatus();
+            if (layoutDropped || positionsDropped) SetStatus("The saved layout was cleared because the screen selection changed.", false);
             UpdateLayoutLabel(ui);
-            UpdateModeIndicators(null);
+            UpdateModeIndicators();
         }
 
         void SaveCurrentLayout(ProfileUi ui)
@@ -1045,37 +1483,107 @@ namespace TVMode
             catch (Exception ex) { SetStatus(ex.Message, true); return; }
 
             var p = Settings.For(ui.Mode);
-            p.Screens = displays.Where(d => d.Active).Select(d => new ScreenRef { Key = d.Key, Name = d.DisplayName }).ToList();
+            var previousScreens = p.Screens;
+            var previousLayout = p.Layout;
+            var previousPositions = p.Positions;
+            var keys = layout.Keys;
+            var captured = displays.Where(d => keys.Contains(d.Key)).Select(d => new ScreenRef { Key = d.Key, Name = d.DisplayName }).ToList();
+            if (captured.Count == 0 || captured.Count != keys.Count)
+            {
+                SetStatus("The connected displays changed while capturing. Try again.", true);
+                return;
+            }
+            p.Screens = captured;
             p.Layout = layout;
-            SaveQuietly();
+            p.Positions = new Dictionary<string, Rectangle>();
+            if (!SaveQuietly())
+            {
+                p.Screens = previousScreens;
+                p.Layout = previousLayout;
+                p.Positions = previousPositions;
+                return;
+            }
+            DismissStatus();
             RefreshAll();
-            SetStatus("Saved to the " + Modes.Name(ui.Mode) + " profile: " + layout.Summary, false);
+            SetStatus("Captured the current layout for " + Modes.Name(ui.Mode) + ".", false);
         }
 
         void ForgetLayout(ProfileUi ui)
         {
-            Settings.For(ui.Mode).Layout = null;
-            SaveQuietly();
+            var p = Settings.For(ui.Mode);
+            var previousLayout = p.Layout;
+            var previousPositions = p.Positions;
+            p.Layout = null;
+            p.Positions = new Dictionary<string, Rectangle>();
+            if (!SaveQuietly())
+            {
+                p.Layout = previousLayout;
+                p.Positions = previousPositions;
+                return;
+            }
+            DismissStatus();
             UpdateLayoutLabel(ui);
-            SetStatus(Modes.Name(ui.Mode) + " profile will use the layout Windows remembers.", false);
-        }
-
-        void ShowLayoutMenu(ProfileUi ui)
-        {
-            bool saved = Settings.For(ui.Mode).Layout != null;
-            var menu = new ContextMenuStrip { Renderer = new ThemedMenuRenderer(), Font = Sc.Body(), ShowImageMargin = false };
-            menu.Items.Add(saved ? "Save again" : "Save", null, delegate { SaveCurrentLayout(ui); });
-            menu.Items.Add("Forget", null, delegate { ForgetLayout(ui); }).Enabled = saved;
-            menu.Closed += delegate { BeginInvoke((MethodInvoker)delegate { menu.Dispose(); }); };
-            menu.Show(ui.LayoutMenu, new Point(ui.LayoutMenu.Width - menu.PreferredSize.Width, ui.LayoutMenu.Height + Sc.S(4)));
+            SetStatus(Modes.Name(ui.Mode) + " will use the layout Windows remembers.", false);
         }
 
         void UpdateLayoutLabel(ProfileUi ui)
         {
-            var layout = Settings.For(ui.Mode).Layout;
-            ui.Layout.ForeColor = layout != null ? Theme.Fg : Theme.Muted;
-            ui.Layout.Text = layout != null ? layout.CompactSummary : "Windows picks the layout";
-            ui.LayoutTip.SetToolTip(ui.Layout, layout != null ? layout.Summary : "");
+            var profile = Settings.For(ui.Mode);
+            bool arranged = profile.Positions.Count > 1 && profile.Keys.SetEquals(profile.Positions.Keys);
+            bool saved = arranged || profile.Layout != null;
+            ui.Layout.ForeColor = saved ? Theme.Fg : Theme.Muted;
+            ui.Layout.Text = arranged ? "Custom screen positions" : saved ? profile.Layout.CompactSummary : "Windows picks the layout";
+            ui.Forget.Enabled = saved;
+            ui.Arrange.Visible = profile.Keys.Count > 1;
+            ui.LayoutTip.SetToolTip(ui.Layout, profile.Layout != null ? profile.Layout.Summary : "");
+        }
+
+        void ArrangeScreens(ProfileUi ui)
+        {
+            var profile = Settings.For(ui.Mode);
+            var screens = profile.Screens.GroupBy(screen => screen.Key).Select(group => group.First()).ToList();
+            if (screens.Count < 2) return;
+            var initial = GetArrangementPreview(profile, screens);
+            using (var dialog = new ArrangeDisplaysDialog(Modes.Name(ui.Mode), UiNative.DpiOf(Handle), screens, initial))
+            {
+                if (dialog.ShowDialog(this) != DialogResult.OK) return;
+                var previous = profile.Positions;
+                profile.Positions = dialog.Positions;
+                if (!SaveQuietly()) { profile.Positions = previous; return; }
+            }
+            DismissStatus();
+            UpdateLayoutLabel(ui);
+            SetStatus(ui.Mode == currentMode ? "Arrangement saved. Reapply the profile to use it."
+                : "Arrangement saved. Switch to this profile to use it.", false);
+        }
+
+        Dictionary<string, Rectangle> GetArrangementPreview(Profile profile, List<ScreenRef> screens)
+        {
+            var keys = profile.Keys;
+            if (keys.SetEquals(profile.Positions.Keys) && DisplayArrangement.IsValid(profile.Positions.Values)) return profile.Positions;
+            var bounds = profile.Layout == null ? new Dictionary<string, Rectangle>() : profile.Layout.ScreenBounds();
+            if (keys.SetEquals(bounds.Keys) && DisplayArrangement.IsValid(bounds.Values)) return bounds;
+
+            var active = new Dictionary<string, Rectangle>();
+            try { active = DisplayManager.CaptureLayout().ScreenBounds(); } catch { }
+            var selected = active.Where(pair => keys.Contains(pair.Key)).ToDictionary(pair => pair.Key, pair => pair.Value);
+            if (keys.SetEquals(selected.Keys) && DisplayArrangement.IsValid(selected.Values)) return selected;
+
+            var sizes = new Dictionary<string, Rectangle>();
+            foreach (var screen in screens)
+            {
+                Rectangle known;
+                if (bounds.TryGetValue(screen.Key, out known) || active.TryGetValue(screen.Key, out known))
+                {
+                    sizes.Add(screen.Key, known);
+                    continue;
+                }
+                var target = displays == null ? null : displays.FirstOrDefault(display => display.Key == screen.Key);
+                Size preferred = target == null ? Size.Empty : DisplayManager.PreferredSize(target);
+                var size = preferred.Width > 0 && preferred.Height > 0 ? preferred : new Size(1920, 1080);
+                sizes.Add(screen.Key, new Rectangle(Point.Empty, size));
+            }
+            return DisplayArrangement.InRow(screens.Select(screen => screen.Key), sizes);
         }
 
         static string ShortName(string displayName)
@@ -1097,18 +1605,26 @@ namespace TVMode
             string id = item.Id;
             string name = id == "" ? "" : item.Name;
             var p = Settings.For(ui.Mode);
+            string previousId = p.AudioId, previousName = p.AudioName;
             p.AudioId = id;
             p.AudioName = name;
-            SaveQuietly();
+            if (!SaveQuietly())
+            {
+                p.AudioId = previousId;
+                p.AudioName = previousName;
+                FillAudio(ui, audioOutputs ?? new List<AudioDevice>());
+                return;
+            }
+            DismissStatus();
 
             if (id == "")
             {
-                SetStatus(Modes.Name(ui.Mode) + " mode will leave the sound output as it is.", false);
+                SetStatus(Modes.Name(ui.Mode) + " will leave the sound output as it is.", false);
                 return;
             }
             // If we're already in that mode, apply the choice right away.
             if (currentMode == ui.Mode) SwitchAudioInBackground(id, name, "", false);
-            else SetStatus("Saved: " + Modes.Name(ui.Mode) + " mode will play sound on " + name + ".", false);
+            else SetStatus("Saved: " + Modes.Name(ui.Mode) + " will play sound on " + name + ".", false);
         }
 
         // ---------------- refresh
@@ -1135,6 +1651,7 @@ namespace TVMode
                 });
             }
             ui.Screens.SetRows(rows);
+            ui.EmptyScreens.Visible = rows.Count == 0;
         }
 
         void FillAudio(ProfileUi ui, List<AudioDevice> outputs)
@@ -1145,76 +1662,211 @@ namespace TVMode
 
         void RefreshAudio()
         {
-            if (pcUi == null) return;
-            if (pcUi.Audio.DroppedDown || tvUi.Audio.DroppedDown) return;
-            List<AudioDevice> outputs;
-            try { outputs = AudioManager.GetOutputs(); }
-            catch (Exception ex) { SetStatus("Couldn't read sound devices: " + ex.Message, true); return; }
-            FillAudio(pcUi, outputs);
-            FillAudio(tvUi, outputs);
+            if (editor == null || editor.Audio.DroppedDown) return;
+            try
+            {
+                audioOutputs = AudioManager.GetOutputs();
+                FillAudio(editor, audioOutputs);
+            }
+            catch (Exception ex) { SetStatus("Couldn't read sound devices: " + ex.Message, true); }
         }
 
         void RefreshAll()
         {
-            if (pcUi == null) return;
-            List<DisplayTarget> displays;
+            if (editor == null) return;
+            string error = null;
             try { displays = DisplayManager.GetDisplays(); }
-            catch (Exception ex)
-            {
-                if (appCard == null)
-                {
-                    FillScreens(pcUi, new List<DisplayTarget>());
-                    FillScreens(tvUi, new List<DisplayTarget>());
-                    UpdateLayoutLabel(pcUi);
-                    UpdateLayoutLabel(tvUi);
-                    UpdateSetupCard(null);
-                    LayoutMain();
-                }
-                SetStatus(ex.Message, true);
-                return;
-            }
-
-            FillScreens(pcUi, displays);
-            FillScreens(tvUi, displays);
-            UpdateLayoutLabel(pcUi);
-            UpdateLayoutLabel(tvUi);
-            UpdateModeIndicators(displays);
+            catch (Exception ex) { displays = null; error = ex.Message; }
             RefreshAudio();
+            FillScreens(editor, displays ?? new List<DisplayTarget>());
+            UpdateLayoutLabel(editor);
+            UpdateModeIndicators();
+            if (error != null) SetStatus(error, true);
         }
 
-        /// <param name="displays">Reuse an existing query, or null to query again.</param>
-        void UpdateModeIndicators(List<DisplayTarget> displays)
+        void UpdateModeIndicators()
         {
-            try
+            if (editor == null) return;
+            currentMode = displays == null ? Mode.Unknown : Modes.Current(displays);
+            var connected = displays == null ? null : new HashSet<string>(displays.Select(display => display.Key));
+            foreach (var tab in tabs)
             {
-                if (displays == null) displays = DisplayManager.GetDisplays();
-                currentMode = Modes.Current(displays);
+                var profile = Settings.For(tab.Mode);
+                var button = tab.Button;
+                button.Selected = tab.Mode == selectedMode;
+                button.Active = tab.Mode == currentMode;
+                if (button.Active) button.Subtitle = "Active";
+                else if (profile.Screens.Count == 0) button.Subtitle = "No screens selected";
+                else if (connected != null && !profile.Keys.Overlaps(connected)) button.Subtitle = "Displays disconnected";
+                else button.Subtitle = profile.Screens.Count + (profile.Screens.Count == 1 ? " screen" : " screens");
+                string profileShortcut = Settings.FormatHotkey(profile.HotkeyMods, profile.HotkeyKey);
+                if (profileShortcut.Length > 0) button.Subtitle += "  ·  " + profileShortcut;
+                button.AccessibleDescription = button.Subtitle;
+                button.Invalidate();
             }
-            catch { currentMode = Mode.Unknown; }
-            if (btnPc == null) return;
+
+            var selected = Settings.For(selectedMode);
+            int total = selected.Screens.Count;
+            int available = connected == null ? 0 : selected.Keys.Count(connected.Contains);
+            editor.State.Text = total == 0 ? "Choose the screens this profile should turn on."
+                : connected == null ? "Display availability is unknown. Use Refresh to try again."
+                : available == 0 ? "Connect a screen in this profile to switch."
+                : available == total ? (available == 1 ? "1 screen connected" : available + " screens connected")
+                : available + " of " + total + " screens connected";
+            editor.Apply.Enabled = total > 0 && (connected == null || available > 0);
+            editor.Apply.Text = selectedMode == currentMode ? "Reapply profile" : "Switch to this profile";
+            if (editor.Wizard != null) editor.Wizard.Visible = total == 0;
+            string shortcut = Settings.FormatHotkey(selected.HotkeyMods, selected.HotkeyKey);
+            editor.Hotkey.Text = shortcut.Length == 0 ? "Set hotkey" : "Edit hotkey";
+            editor.LayoutTip.SetToolTip(editor.Hotkey, shortcut.Length == 0 ? "Assign a direct switch shortcut" : shortcut);
 
             string hk = Settings.HotkeyText;
-            btnPc.Active = currentMode == Mode.PC;
-            btnTv.Active = currentMode == Mode.TV;
-            btnPc.Subtitle = btnPc.Active ? "Active now" : "Switch  ·  " + hk;
-            btnTv.Subtitle = btnTv.Active ? "Active now" : "Switch  ·  " + hk;
-            btnPc.AccessibleDescription = btnPc.Subtitle;
-            btnTv.AccessibleDescription = btnTv.Subtitle;
-            btnPc.Invalidate();
-            btnTv.Invalidate();
-
-            UpdateSetupCard(displays);
-            LayoutMain();
-            pill.Text = setupHeading.Text.Length == 0 && currentMode == Mode.Unknown ? "Custom setup" : "";
-            pill.Visible = pill.Text.Length > 0;
-            pill.Fill = Theme.Hover;
-            pill.TextFg = Theme.Muted;
-            pill.Fit(Sc);
-            pill.Invalidate();
-
-            string mode = currentMode == Mode.TV ? "TV mode" : currentMode == Mode.PC ? "PC mode" : "ready";
+            cycleShortcut.Text = "Cycle profiles  ·  " + hk;
+            string mode = currentMode == Mode.Unknown ? "Custom setup" : Modes.Name(currentMode);
+            activeProfile.Text = currentMode == Mode.Unknown ? mode : "Active: " + mode;
             string trayText = Program.AppName + " - " + mode + " (" + hk + ")";
             tray.Text = trayText.Length <= 63 ? trayText : Program.AppName + " - " + mode;
+            LayoutMain();
+        }
+
+        class RenameProfileDialog : ThemedForm
+        {
+            readonly Mode mode;
+            TextBox input;
+            Label error;
+
+            public RenameProfileDialog(Mode mode, int dpi) : base(dpi)
+            {
+                this.mode = mode;
+                Text = "Rename profile";
+                FormBorderStyle = FormBorderStyle.FixedDialog;
+                MaximizeBox = MinimizeBox = false;
+                ShowInTaskbar = false;
+                StartPosition = FormStartPosition.CenterParent;
+                KeyPreview = true;
+                BuildUi();
+            }
+
+            protected override void BuildUi()
+            {
+                string value = input == null ? Modes.Name(mode) : input.Text;
+                ClearUi();
+                const float width = 416;
+                ClientSize = new Size(Sc.S(width), Sc.S(172));
+                Caption(this, "Profile name", 16, 16, width - 32);
+                input = Place(this, new TextField(Sc, value, "Profile name"), 16, 36, width - 32, 36).Input;
+                input.MaxLength = Settings.MaxProfileNameLength;
+                error = AddLabel(this, "Leave blank to restore " + Modes.DefaultName(mode) + ".", 16, 80, width - 32, 38, Sc.Body(), Theme.Muted);
+                var save = Place(this, new FlatButton { Text = "Save", Font = Sc.Body(true), Style = FlatButton.Kind.Primary },
+                    width - 104, 124, 88, 32);
+                save.Click += delegate { SaveName(); };
+                var cancel = Place(this, new FlatButton { Text = "Cancel", Font = Sc.Body() },
+                    width - 200, 124, 88, 32);
+                cancel.Click += delegate { DialogResult = DialogResult.Cancel; };
+                ActiveControl = input;
+                input.SelectAll();
+            }
+
+            void SaveName()
+            {
+                try { Settings.RenameProfile(mode, input.Text); }
+                catch (Exception ex)
+                {
+                    error.Text = "Couldn't rename the profile. " + ex.Message;
+                    error.ForeColor = Theme.Danger;
+                    return;
+                }
+                DialogResult = DialogResult.OK;
+            }
+
+            protected override void OnKeyDown(KeyEventArgs e)
+            {
+                if (e.KeyCode == Keys.Escape) { DialogResult = DialogResult.Cancel; e.SuppressKeyPress = true; }
+                if (e.KeyCode == Keys.Enter && input.Focused) { SaveName(); e.SuppressKeyPress = true; }
+                base.OnKeyDown(e);
+            }
+        }
+
+        class ProfileHotkeyDialog : ThemedForm
+        {
+            const float WidthLogical = 460;
+            readonly MainForm main;
+            public readonly Mode Mode;
+            HotkeyBox hotkey;
+            Label status;
+            FlatButton removeHotkey;
+
+            public ProfileHotkeyDialog(MainForm main, Mode mode, int dpi) : base(dpi)
+            {
+                this.main = main;
+                Mode = mode;
+                Text = Modes.Name(mode) + " hotkey";
+                FormBorderStyle = FormBorderStyle.FixedDialog;
+                MaximizeBox = MinimizeBox = false;
+                ShowInTaskbar = false;
+                StartPosition = FormStartPosition.CenterParent;
+                KeyPreview = true;
+                BuildUi();
+            }
+
+            protected override void BuildUi()
+            {
+                if (hotkey != null) hotkey.SetRecording(false);
+                ClearUi();
+                ClientSize = new Size(Sc.S(WidthLogical), Sc.S(184));
+                Caption(this, "Direct switch hotkey", 16, 16, WidthLogical - 32);
+                hotkey = Place(this, new HotkeyBox { Font = Sc.Body(true), AccessibleName = "Direct switch hotkey" },
+                    16, 40, WidthLogical - 144, 40);
+                hotkey.RecordingChanged += delegate
+                {
+                    main.SetHotkeyRecording(hotkey.Recording);
+                    Report(hotkey.Recording ? "Press Ctrl or Alt with a key, or use an F-key. Esc cancels." : "", false);
+                };
+                hotkey.Recorded += (mods, key) => ChangeHotkey(mods, key);
+                removeHotkey = Place(this, new FlatButton { Text = "Clear hotkey", Font = Sc.Body() },
+                    WidthLogical - 116, 40, 100, 40);
+                removeHotkey.Click += delegate { ChangeHotkey(0, Keys.None); };
+                status = AddLabel(this, "", 16, 88, WidthLogical - 32, 40, Sc.Body(), Theme.Muted);
+                var done = Place(this, new FlatButton { Text = "Done", Style = FlatButton.Kind.Primary, Font = Sc.Body(true) },
+                    WidthLogical - 96, 136, 80, 32);
+                done.Click += delegate { Close(); };
+                UpdateHotkey();
+            }
+
+            void ChangeHotkey(uint mods, Keys key)
+            {
+                string error = main.TryChangeHotkey(Mode, mods, key);
+                if (error != null) { Report(error, true); return; }
+                UpdateHotkey();
+                hotkey.SetRecording(false);
+                Report(key == Keys.None ? "Hotkey cleared." : "Press " + hotkey.Combo + " to switch to " + Modes.Name(Mode) + ".", false);
+            }
+
+            void UpdateHotkey()
+            {
+                var profile = Settings.For(Mode);
+                hotkey.Combo = Settings.FormatHotkey(profile.HotkeyMods, profile.HotkeyKey);
+                hotkey.Invalidate();
+                removeHotkey.Enabled = profile.HotkeyKey != 0;
+            }
+
+            void Report(string message, bool error)
+            {
+                status.Text = message;
+                status.ForeColor = error ? Theme.Danger : Theme.Muted;
+            }
+
+            protected override void OnFormClosed(FormClosedEventArgs e)
+            {
+                hotkey.SetRecording(false);
+                base.OnFormClosed(e);
+            }
+
+            protected override void OnKeyDown(KeyEventArgs e)
+            {
+                if (e.KeyCode == Keys.Escape && !hotkey.Recording) { Close(); e.Handled = true; }
+                base.OnKeyDown(e);
+            }
         }
     }
 
@@ -1224,13 +1876,19 @@ namespace TVMode
         public SavedLayout Layout;
         public string AudioId;
         public Mode LastMode;
+        public Profile LastProfile;
 
         /// <summary>Snapshot of what's on now, or null if it can't be read (then the switch simply isn't confirmed).</summary>
         public static PreviousSetup Capture()
         {
             try
             {
-                var p = new PreviousSetup { Layout = DisplayManager.CaptureLayout(), LastMode = Settings.LastMode };
+                var p = new PreviousSetup
+                {
+                    Layout = DisplayManager.CaptureLayout(),
+                    LastMode = Settings.LastMode,
+                    LastProfile = Settings.FindProfile(Settings.LastMode)
+                };
                 try { p.AudioId = AudioManager.GetDefaultId(); } catch { }
                 return p;
             }
@@ -1295,24 +1953,23 @@ namespace TVMode
             const float w = 460;
             ClientSize = new Size(Sc.S(w), Sc.S(496));
 
-            Caption(this, "Switch hotkey", 24, 24, w - 48);
+            Caption(this, "Cycle profiles hotkey", 24, 24, w - 48);
             hotkey = Place(this, new HotkeyBox { Font = Sc.Body(true), Combo = Settings.HotkeyText }, 24, 48, w - 48, 40);
             hotkey.RecordingChanged += delegate
             {
-                // Release the hotkey while recording, so pressing the current combo doesn't switch screens.
-                if (hotkey.Recording) main.UnregisterToggleHotkey(); else main.RegisterToggleHotkey();
-                SetHint(hotkey.Recording ? "Press Ctrl and/or Alt with a key. Esc cancels." : "Toggles between PC and TV mode from anywhere. Click to change it.", false);
+                main.SetHotkeyRecording(hotkey.Recording);
+                SetHint(hotkey.Recording ? "Press Ctrl and/or Alt with a key. Esc cancels." : "Cycles through profiles from anywhere. Click to change it.", false);
             };
             hotkey.Recorded += (mods, key) =>
             {
-                string err = main.TryChangeHotkey(mods, key);
+                string err = main.TryChangeHotkey(Mode.Unknown, mods, key);
                 if (err != null) { SetHint(err, true); return; }
                 hotkey.Combo = Settings.HotkeyText;
                 hotkey.SetRecording(false);
                 SetHint("Saved. Press " + Settings.HotkeyText + " to switch.", false);
             };
             hint = AddLabel(this, "", 24, 96, w - 48, 24, Sc.Small(), Theme.Muted);
-            SetHint("Toggles between PC and TV mode from anywhere. Click to change it.", false);
+            SetHint("Cycles through profiles from anywhere. Click to change it.", false);
 
             Caption(this, "General", 24, 136, w - 48);
             var startup = Place(this, new Toggle { Text = "Start with Windows", Font = Sc.Body(), ForeColor = Theme.Fg }, 24, 160, w - 48, 24);
@@ -1341,14 +1998,14 @@ namespace TVMode
             AddLabel(this, "Highest rate on the charger, " + DisplayManager.BatteryRefreshHz + "Hz on battery, like G-Helper. Applied after every switch.",
                 74, 244, w - 98, 32, Sc.Small(), Theme.Muted);
 
-            var confirm = Place(this, new Toggle { Text = "Ask to keep TV mode", Font = Sc.Body(), ForeColor = Theme.Fg }, 24, 288, w - 48, 24);
+            var confirm = Place(this, new Toggle { Text = "Confirm switches to secondary profiles", Font = Sc.Body(), ForeColor = Theme.Fg }, 24, 288, w - 48, 24);
             confirm.SetQuietly(Settings.ConfirmTvSwitch);
             confirm.CheckedChanged += delegate
             {
                 Settings.ConfirmTvSwitch = confirm.Checked;
                 try { Settings.Save(); } catch (Exception ex) { SetHint("Couldn't save settings: " + ex.Message, true); }
             };
-            AddLabel(this, "After switching to TV mode, press Keep (or Enter). If you don't within 15 seconds - say the TV shows no picture - your previous screens come back.",
+            AddLabel(this, "Select Keep or press Enter within 15 seconds. If the timer runs out, your previous screens come back.",
                 74, 312, w - 98, 48, Sc.Small(), Theme.Muted);
 
             var setup = Place(this, new FlatButton { Text = "Setup wizard", Font = Sc.Body() }, 24, 384, 128, 32);
@@ -1394,6 +2051,12 @@ namespace TVMode
             hint.ForeColor = error ? Theme.Danger : Theme.Muted;
         }
 
+        protected override void OnFormClosed(FormClosedEventArgs e)
+        {
+            hotkey.SetRecording(false);
+            base.OnFormClosed(e);
+        }
+
         protected override void OnKeyDown(KeyEventArgs e)
         {
             if (e.KeyCode == Keys.Escape && !hotkey.Recording) { Close(); e.Handled = true; }
@@ -1413,7 +2076,7 @@ namespace TVMode
 
         public AppPicker(int dpi) : base(dpi)
         {
-            Text = "Choose an app for TV mode";
+            Text = "Choose an app for " + Modes.Name(Mode.TV);
             FormBorderStyle = FormBorderStyle.FixedDialog;
             MaximizeBox = MinimizeBox = false;
             ShowInTaskbar = false;
@@ -1586,7 +2249,7 @@ namespace TVMode
         {
             using (var dlg = new OpenFileDialog
             {
-                Title = "App to open in TV mode",
+                Title = "App to open in " + Modes.Name(Mode.TV),
                 Filter = "Apps and shortcuts (*.exe;*.lnk;*.url;*.bat;*.cmd)|*.exe;*.lnk;*.url;*.bat;*.cmd|All files (*.*)|*.*",
                 DereferenceLinks = false
             })
@@ -1659,15 +2322,15 @@ namespace TVMode
                 y += 32;
             }
 
-            primary = Place(this, new Toggle { Text = "Wait for a TV profile screen to become the main display",
+            primary = Place(this, new Toggle { Text = "Wait for a screen in this profile to become the main display",
                 Font = Sc.Body(), ForeColor = Theme.Fg, Surface = BackColor }, 16, y, w - 32, 24);
             primary.SetQuietly(waitForPrimary);
-            audio = Place(this, new Toggle { Text = "Wait for the TV sound output to become the default",
+            audio = Place(this, new Toggle { Text = "Wait for this profile’s sound output to become the default",
                 Font = Sc.Body(), ForeColor = Theme.Fg, Surface = BackColor }, 16, y + 32, w - 32, 24);
             audio.SetQuietly(waitForAudio);
             AddLabel(this, "Apps are skipped after 12 seconds if a selected check is still pending.",
                 16, y + 64, w - 32, 16, Sc.Small(), Theme.Muted);
-            AddLabel(this, "The sound check needs an output selected in the TV profile.",
+            AddLabel(this, "Choose a sound output in the profile to use this check.",
                 16, y + 88, w - 32, 16, Sc.Small(), Theme.Muted);
             y += 120;
             ClientSize = new Size(Sc.S(w), Sc.S(y + 48));
@@ -1778,7 +2441,7 @@ namespace TVMode
             Color accent = error ? Theme.Danger : Theme.Accent;
             Controls.Add(new Panel { Left = 0, Top = 0, Width = Width, Height = sc.S(4), BackColor = accent });
 
-            string glyph = error ? Theme.GlyphWarning : mode == Mode.TV ? Theme.GlyphTv : mode == Mode.PC ? Theme.GlyphPc : Theme.GlyphRefresh;
+            string glyph = error ? Theme.GlyphWarning : mode == Mode.Unknown ? Theme.GlyphRefresh : Theme.GlyphTv;
             Controls.Add(new Label
             {
                 Text = glyph, Left = 0, Top = sc.S(22), Width = Width, Height = sc.S(48), TextAlign = ContentAlignment.MiddleCenter,
