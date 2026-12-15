@@ -1251,9 +1251,20 @@ namespace TVMode
         public static uint HotkeyKey = (uint)Keys.T;
         public static bool LaptopRefreshFollowsPower = true;
         public static bool ConfirmTvSwitch = true; // ask "Keep this setup?" after switching to TV mode; go back if unanswered
-        public static List<TvApp> TvApps = new List<TvApp>(); // apps to open in TV mode, in order
+        public static bool? DarkMode;
+        static readonly List<TvApp> pcApps = new List<TvApp>();
+        static readonly List<TvApp> tvApps = new List<TvApp>();
         public static Mode LastMode = Mode.Unknown; // last mode switched to (tie-break when both profiles match)
         public static bool SetupPending;
+
+        public static bool SupportsApps(Mode mode) { return mode == Mode.PC || mode == Mode.TV; }
+
+        public static Mode OtherAppProfile(Mode mode) { return mode == Mode.PC ? Mode.TV : Mode.PC; }
+
+        public static List<TvApp> AppsFor(Mode mode)
+        {
+            return mode == Mode.PC ? pcApps : tvApps;
+        }
 
         static string Clean(string s) { return (s ?? "").Replace('\t', ' ').Replace('\r', ' ').Replace('\n', ' ').Trim(); }
 
@@ -1497,25 +1508,29 @@ namespace TVMode
                             case "HotkeyKey": if (uint.TryParse(v, out u) && u != 0) HotkeyKey = u; break;
                             case "LaptopRefreshFollowsPower": LaptopRefreshFollowsPower = v.Trim() != "0"; break;
                             case "ConfirmTvSwitch": ConfirmTvSwitch = v.Trim() != "0"; break;
+                            case "DarkMode":
+                                DarkMode = v.Trim() == "1" ? true : v.Trim() == "0" ? false : (bool?)null;
+                                break;
                             case "TvAppPath": TvAppPath = v.Trim(); break;
                             case "TvAppArgs": TvAppArgs = v.Trim(); break;
                             case "TvAppName": TvAppName = v.Trim(); break;
                             case "LastMode": LastMode = ParseLastMode(v); break;
                             case "TvAppClose": TvAppClose = v.Trim() != "0"; break;
                             case "TvApps": hasAppList = true; break;
+                            case "PcApp":
                             case "TvApp":
                                 {
                                     var p = v.Split('\t');
                                     if (p.Length >= 2 && p[1].Trim() != "")
-                                        TvApps.Add(new TvApp
+                                        (k == "PcApp" ? pcApps : tvApps).Add(new TvApp
                                         {
                                             Name = p[0].Trim(), Path = p[1].Trim(), Args = p.Length > 2 ? p[2].Trim() : "",
-                                            CloseOnPc = p.Length <= 3 || p[3].Trim() != "0",
+                                            CloseOnReturn = p.Length <= 3 || p[3].Trim() != "0",
                                             WaitForPrimary = p.Length > 4 && p[4].Trim() == "1",
                                             WaitForAudio = p.Length > 5 && p[5].Trim() == "1",
-                                            OpenInTv = p.Length <= 6 || p[6].Trim() != "0"
+                                            OpenOnSwitch = p.Length <= 6 || p[6].Trim() != "0"
                                         });
-                                    hasAppList = true;
+                                    if (k == "TvApp") hasAppList = true;
                                     break;
                                 }
                             case "TvKey": legacyTvKey = v.Trim(); break;     // old format
@@ -1529,7 +1544,7 @@ namespace TVMode
 
             // Older versions had a single TV app.
             if (!hasAppList && !string.IsNullOrEmpty(TvAppPath))
-                TvApps.Add(new TvApp { Name = TvAppName, Path = TvAppPath, Args = TvAppArgs, CloseOnPc = TvAppClose });
+                tvApps.Add(new TvApp { Name = TvAppName, Path = TvAppPath, Args = TvAppArgs, CloseOnReturn = TvAppClose });
 
             if (hasProfiles) return;
 
@@ -1546,6 +1561,14 @@ namespace TVMode
             if (!string.IsNullOrEmpty(legacyTvKey))
                 Tv.Screens.Add(new ScreenRef { Key = legacyTvKey, Name = legacyTvName ?? "TV" });
             if (!firstRun) { try { Save(); } catch { } }
+        }
+
+        static void WriteApps(List<string> lines, string key, List<TvApp> apps)
+        {
+            foreach (var app in apps)
+                lines.Add(key + "=" + Clean(app.Name) + "\t" + Clean(app.Path) + "\t" + Clean(app.Args) + "\t" + (app.CloseOnReturn ? "1" : "0")
+                    + "\t" + (app.WaitForPrimary ? "1" : "0") + "\t" + (app.WaitForAudio ? "1" : "0")
+                    + "\t" + (app.OpenOnSwitch ? "1" : "0"));
         }
 
         public static void Save()
@@ -1565,12 +1588,11 @@ namespace TVMode
             lines.Add("HotkeyKey=" + HotkeyKey);
             lines.Add("LaptopRefreshFollowsPower=" + (LaptopRefreshFollowsPower ? "1" : "0"));
             lines.Add("ConfirmTvSwitch=" + (ConfirmTvSwitch ? "1" : "0"));
+            if (DarkMode.HasValue) lines.Add("DarkMode=" + (DarkMode.Value ? "1" : "0"));
             lines.Add(LastModeLine());
             lines.Add("TvApps=1"); // marks the list format, so an empty list stays empty
-            foreach (var a in TvApps)
-                lines.Add("TvApp=" + Clean(a.Name) + "\t" + Clean(a.Path) + "\t" + Clean(a.Args) + "\t" + (a.CloseOnPc ? "1" : "0")
-                    + "\t" + (a.WaitForPrimary ? "1" : "0") + "\t" + (a.WaitForAudio ? "1" : "0")
-                    + "\t" + (a.OpenInTv ? "1" : "0"));
+            WriteApps(lines, "PcApp", pcApps);
+            WriteApps(lines, "TvApp", tvApps);
             WriteLayout(lines, "Pc", Pc);
             WriteLayout(lines, "Tv", Tv);
             WritePositions(lines, "Pc", Pc);
@@ -1818,17 +1840,19 @@ namespace TVMode
         public string Name = "";
         public string Path = "";       // .exe, shortcut, steam:// link or shell:AppsFolder\... Store app
         public string Args = "";
-        public bool CloseOnPc = true;  // close it again when going back to PC mode
-        public bool OpenInTv = true;   // off = stays in the list but doesn't open automatically in TV mode
+        public bool CloseOnReturn = true;
+        public bool OpenOnSwitch = true;
         public bool WaitForPrimary;
         public bool WaitForAudio;
+
+        public TvApp Copy() { return (TvApp)MemberwiseClone(); }
 
         /// <summary>Identifies the app in the launch-state file.</summary>
         public string Key { get { return (Path ?? "").Trim().ToLowerInvariant(); } }
     }
 
     /// <summary>
-    /// Opens the TV-mode apps and remembers, per app, exactly which processes it started (PID + start time, in a file
+    /// Opens profile apps and remembers, per app, exactly which processes it started (PID + start time, in a file
     /// so the command line and a restarted app agree). Only those are closed later - never a copy you opened yourself.
     /// </summary>
     static class AppLauncher
@@ -2139,29 +2163,39 @@ namespace TVMode
             public TvApp App;
             public string Message;
             public bool Error;
+            public bool Opening;
         }
 
         /// <summary>
-        /// Opens (TV) or closes (PC, only apps with CloseOnPc) every TV app, all at the same time - each one may wait a
-        /// few seconds. <paramref name="report"/> is called (from a worker thread) as each app finishes.
+        /// Runs the destination profile's app actions, closing apps before opening new ones.
+        /// <paramref name="report"/> is called from a worker thread as each app finishes.
         /// </summary>
-        public static void RunAll(bool open, IEnumerable<TvApp> apps, HashSet<string> tvKeys, string audioId,
+        public static void RunAll(List<TvApp> opening, List<TvApp> closing, HashSet<string> screenKeys, string audioId,
             Action<Result> report, Func<bool> cancelled = null)
         {
+            if (opening.Count == 0 && closing.Count == 0) return;
+            if (cancelled == null) cancelled = () => false;
             using (var mutex = new Mutex(false, "TVMode_AppBatch_7b3f"))
             {
                 try { mutex.WaitOne(); }
                 catch (AbandonedMutexException) { }
-                try { RunBatch(open, apps, report, tvKeys, audioId, cancelled ?? (() => false)); }
+                try
+                {
+                    RunBatch(false, closing, report, screenKeys, audioId, cancelled);
+                    if (opening.Count > 0 && !cancelled())
+                    {
+                        Thread.Sleep(1200); // Let the destination screens finish switching.
+                        RunBatch(true, opening, report, screenKeys, audioId, cancelled);
+                    }
+                }
                 finally { mutex.ReleaseMutex(); }
             }
         }
 
-        static void RunBatch(bool open, IEnumerable<TvApp> apps, Action<Result> report, HashSet<string> tvKeys,
+        static void RunBatch(bool open, IEnumerable<TvApp> apps, Action<Result> report, HashSet<string> screenKeys,
             string audioId, Func<bool> cancelled)
         {
-            // Opening skips apps switched off for TV mode; closing still covers them, in case one was opened before it was switched off.
-            var groups = apps.Where(a => !string.IsNullOrEmpty(a.Path) && (open ? a.OpenInTv : a.CloseOnPc))
+            var groups = apps.Where(a => !string.IsNullOrEmpty(a.Path))
                 .GroupBy(a => ProcessNameFor(a.Path) ?? a.Key, StringComparer.OrdinalIgnoreCase);
             var threads = new List<Thread>();
             foreach (var group in groups)
@@ -2171,12 +2205,13 @@ namespace TVMode
                 {
                     foreach (var app in batch)
                     {
-                        var r = new Result { App = app };
+                        if (cancelled()) return;
+                        var r = new Result { App = app, Opening = open };
                         try
                         {
                             if (open)
                             {
-                                r.Message = WaitForLaunch(app, tvKeys, audioId, cancelled);
+                                r.Message = WaitForLaunch(app, screenKeys, audioId, cancelled);
                                 if (cancelled()) return;
                             }
                             r.Error = r.Message != null;
@@ -2194,13 +2229,13 @@ namespace TVMode
             foreach (var t in threads) t.Join();
         }
 
-        static string WaitForLaunch(TvApp app, HashSet<string> tvKeys, string audioId, Func<bool> cancelled)
+        static string WaitForLaunch(TvApp app, HashSet<string> screenKeys, string audioId, Func<bool> cancelled)
         {
             bool checkAudio = app.WaitForAudio && !string.IsNullOrEmpty(audioId);
             var timer = System.Diagnostics.Stopwatch.StartNew();
             while (!cancelled())
             {
-                bool primaryReady = !app.WaitForPrimary || DisplayManager.IsPrimaryInProfile(tvKeys);
+                bool primaryReady = !app.WaitForPrimary || DisplayManager.IsPrimaryInProfile(screenKeys);
                 bool audioReady = !checkAudio || string.Equals(AudioManager.GetDefaultId(), audioId, StringComparison.OrdinalIgnoreCase);
                 if (primaryReady && audioReady) return null;
                 if (timer.ElapsedMilliseconds >= 12000)
@@ -2299,10 +2334,15 @@ namespace TVMode
                             if (p.Positions.Count > 1 && p.Keys.SetEquals(p.Positions.Keys))
                                 Console.WriteLine("  Screen positions: custom");
                         }
-                        Console.WriteLine("Apps for " + Modes.Name(Mode.TV) + ":" + (Settings.TvApps.Count == 0 ? " (none)" : ""));
-                        foreach (var a in Settings.TvApps)
-                            Console.WriteLine("  " + AppLauncher.NameOf(a) + (a.OpenInTv ? "" : "  (off - doesn't open in " + Modes.Name(Mode.TV) + ")")
-                                + (a.CloseOnPc && AppLauncher.CanClose(a.Path) ? "  (auto-close in " + Modes.Name(Mode.PC) + ")" : "  (kept open in " + Modes.Name(Mode.PC) + ")"));
+                        foreach (var mode in Settings.ProfileModes.Where(Settings.SupportsApps))
+                        {
+                            var apps = Settings.AppsFor(mode);
+                            string openProfile = Modes.Name(mode), closeProfile = Modes.Name(Settings.OtherAppProfile(mode));
+                            Console.WriteLine("Apps for " + openProfile + ":" + (apps.Count == 0 ? " (none)" : ""));
+                            foreach (var app in apps)
+                                Console.WriteLine("  " + AppLauncher.NameOf(app) + (app.OpenOnSwitch ? "" : "  (off - doesn't open in " + openProfile + ")")
+                                    + (app.CloseOnReturn && AppLauncher.CanClose(app.Path) ? "  (auto-close in " + closeProfile + ")" : "  (kept open in " + closeProfile + ")"));
+                        }
                         return 0;
                     }
                     if (!SetupSession.TryEnter())
@@ -2369,11 +2409,12 @@ namespace TVMode
                         Console.Error.WriteLine("Sound: " + err);
                 });
             }
-            if (code != 3 && (mode == Mode.PC || mode == Mode.TV) && Settings.TvApps.Count > 0)
+            if (code != 3 && Settings.SupportsApps(mode))
             {
-                if (mode == Mode.TV) Thread.Sleep(1200); // let the TV finish switching so the apps open there
                 var printLock = new object();
-                AppLauncher.RunAll(mode == Mode.TV, Settings.TvApps, prof.Keys, prof.AudioId,
+                var opening = Settings.AppsFor(mode).Where(a => a.OpenOnSwitch).ToList();
+                var closing = Settings.AppsFor(Settings.OtherAppProfile(mode)).Where(a => a.CloseOnReturn).ToList();
+                AppLauncher.RunAll(opening, closing, prof.Keys, prof.AudioId,
                     r => { lock (printLock) (r.Error ? Console.Error : Console.Out).WriteLine(r.Message); });
             }
             if (sound != null) sound.GetAwaiter().GetResult();

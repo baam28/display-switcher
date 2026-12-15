@@ -450,12 +450,15 @@ namespace TVMode
                 w - 178, 17, 160, 36);
             ui.Apply.Click += delegate { DoSwitch(mode); };
 
-            if (mode == Mode.TV)
+            if (Settings.SupportsApps(mode))
             {
                 ui.DisplaysTab = Place(ui.Header, new FlatButton { Text = "Displays & sound", Font = Sc.Body(true) }, 18, 74, 132, 28);
                 ui.DisplaysTab.Click += delegate { ShowApps(false); };
                 ui.AppsTab = Place(ui.Header, new FlatButton { Font = Sc.Body(true) }, 158, 74, 72, 28);
                 ui.AppsTab.Click += delegate { ShowApps(true); };
+            }
+            if (mode == Mode.TV)
+            {
                 ui.Wizard = Place(ui.Header, new FlatButton { Text = "Setup wizard", Font = Sc.Body() }, w - 294, 74, 96, 28);
                 ui.Wizard.Click += delegate { OpenSetup(); };
             }
@@ -540,12 +543,12 @@ namespace TVMode
                 editor.DisplaysTab.Style = showingApps ? FlatButton.Kind.Secondary : FlatButton.Kind.Primary;
                 editor.DisplaysTab.Invalidate();
                 editor.AppsTab.Style = showingApps ? FlatButton.Kind.Primary : FlatButton.Kind.Secondary;
-                editor.AppsTab.Text = "Apps (" + Settings.TvApps.Count + ")";
+                editor.AppsTab.Text = "Apps (" + Settings.AppsFor(selectedMode).Count + ")";
                 editor.AppsTab.Invalidate();
             }
             if (showingApps)
             {
-                int appCount = Settings.TvApps.Count;
+                int appCount = Settings.AppsFor(selectedMode).Count;
                 float headH = appCount > 0 ? 72 : 48, footH = appCount > 0 ? 12 : 8;
                 int visible = Math.Max(1, Math.Min(Math.Min(appCount, MaxVisibleApps), (int)((available / Sc.F - headH - footH) / AppRowH)));
                 if (appCard == null || appCardVisibleRows != visible)
@@ -574,18 +577,17 @@ namespace TVMode
         // Two switch columns on every app row, under headings at the top of the list.
         const float SwitchColW = 108, RowButtonW = 24;
 
-        /// <summary>X (in row coordinates) where a switch column starts: 0 = "Open in Profile 2", 1 = "Close in Profile 1".</summary>
+        /// <summary>X (in row coordinates) where the open or close switch column starts.</summary>
         static float SwitchColX(float rowWidth, int column)
         {
             float buttons = RowButtonW * 2 + 8;
             return rowWidth - 12 - buttons - 8 - SwitchColW * (2 - column);
         }
 
-        /// <summary>"Apps for Profile 2": one row per app with two labeled switches.</summary>
         Card BuildAppCard(float x, float w, float headH, float rowsHeight, float footH, int visible)
         {
-            var apps = Settings.TvApps;
-            string title = "Apps for " + Modes.Name(Mode.TV);
+            var apps = Settings.AppsFor(selectedMode);
+            string title = "Apps for " + Modes.Name(selectedMode);
             var card = Place(editorViewport, new Card { Radius = 12 * Sc.F, AccessibleName = title, AccessibleRole = AccessibleRole.Grouping },
                 x, 0, w, headH + rowsHeight + footH);
             float iw = w - 32;
@@ -623,8 +625,9 @@ namespace TVMode
 
         void BuildAppRow(Card rows, TvApp app, float top, float w)
         {
+            Mode mode = selectedMode;
             string name = AppLauncher.NameOf(app);
-            string openProfile = Modes.Name(Mode.TV), closeProfile = Modes.Name(Mode.PC);
+            string openProfile = Modes.Name(mode), closeProfile = Modes.Name(Settings.OtherAppProfile(mode));
             float rw = w - 16;
             var row = Place(rows, new Card { Fill = Theme.Inset, BackColor = Theme.Card, Radius = 8 * Sc.F,
                 AccessibleName = name, AccessibleRole = AccessibleRole.Grouping }, 8, top + 4, rw, AppRowH - 8);
@@ -639,34 +642,32 @@ namespace TVMode
             var title = AddLabel(row, name, textX, 2, textW, 20, Sc.Body(true), Theme.Fg);
             var summary = AddLabel(row, "", textX, 21, textW, 18, Sc.Small(), Theme.Muted);
 
-            // Column 1: does this app open automatically in Profile 2? (It stays in the list either way.)
             var open = Place(row, new Toggle { Name = "openApp", Surface = Theme.Inset, AccessibleName = "Open " + name + " in " + openProfile },
                 SwitchColX(rw, 0) + (SwitchColW - switchW) / 2, 8, switchW, 24);
-            open.SetQuietly(app.OpenInTv);
+            open.SetQuietly(app.OpenOnSwitch);
             var tips = new ToolTip();
             row.Disposed += delegate { tips.Dispose(); };
             tips.SetToolTip(open, "Opens automatically when switching to " + openProfile + ".");
 
-            // Column 2: close it again when going back to Profile 1?
             var close = Place(row, new Toggle { Name = "closeApp", Surface = Theme.Inset, AccessibleName = "Close " + name + " in " + closeProfile },
                 SwitchColX(rw, 1) + (SwitchColW - switchW) / 2, 8, switchW, 24);
-            close.SetQuietly(canClose && app.CloseOnPc);
+            close.SetQuietly(canClose && app.CloseOnReturn);
 
             Image faded = null;
             row.Disposed += delegate { if (faded != null) faded.Dispose(); };
             Action showState = delegate
             {
-                title.ForeColor = app.OpenInTv ? Theme.Fg : Theme.Muted;
-                summary.Text = Summary(app, canClose);
-                summary.ForeColor = app.OpenInTv ? Theme.Muted : Theme.Faint;
-                if (icon != null && !app.OpenInTv && faded == null) faded = Faded(icon);
-                pic.Image = app.OpenInTv ? icon : faded;
+                title.ForeColor = app.OpenOnSwitch ? Theme.Fg : Theme.Muted;
+                summary.Text = Summary(app, canClose, openProfile, closeProfile);
+                summary.ForeColor = app.OpenOnSwitch ? Theme.Muted : Theme.Faint;
+                if (icon != null && !app.OpenOnSwitch && faded == null) faded = Faded(icon);
+                pic.Image = app.OpenOnSwitch ? icon : faded;
 
                 // Closing only matters for an app that opens, and only some apps can be closed.
-                close.Enabled = canClose && app.OpenInTv;
+                close.Enabled = canClose && app.OpenOnSwitch;
                 tips.SetToolTip(close,
                     !canClose ? "Store apps and web links can't be closed automatically - close it yourself."
-                    : !app.OpenInTv ? "Turn on the opening switch first."
+                    : !app.OpenOnSwitch ? "Turn on the opening switch first."
                     : AppLauncher.IsSteam(app.Path) ? "On: leaves Big Picture when you go back to " + closeProfile + " (and quits Steam if Display Switcher started it).\nOff: Big Picture stays open."
                     : "On: closes " + name + " when you go back to " + closeProfile + " (only the copy Display Switcher opened).\nOff: it stays open.");
             };
@@ -674,25 +675,25 @@ namespace TVMode
 
             open.CheckedChanged += delegate
             {
-                bool before = app.OpenInTv;
-                app.OpenInTv = open.Checked;
+                bool before = app.OpenOnSwitch;
+                app.OpenOnSwitch = open.Checked;
                 if (!SaveQuietly())
                 {
-                    app.OpenInTv = before;
+                    app.OpenOnSwitch = before;
                     open.SetQuietly(before);
                     return;
                 }
                 DismissStatus();
                 showState();
-                SetStatus(app.OpenInTv ? name + " will open in " + openProfile + "." : name + " won't open in " + openProfile + ". It stays in the list.", false);
+                SetStatus(app.OpenOnSwitch ? name + " will open in " + openProfile + "." : name + " won't open in " + openProfile + ". It stays in the list.", false);
             };
             close.CheckedChanged += delegate
             {
-                bool before = app.CloseOnPc;
-                app.CloseOnPc = close.Checked;
+                bool before = app.CloseOnReturn;
+                app.CloseOnReturn = close.Checked;
                 if (!SaveQuietly())
                 {
-                    app.CloseOnPc = before;
+                    app.CloseOnReturn = before;
                     close.SetQuietly(before);
                     return;
                 }
@@ -710,7 +711,7 @@ namespace TVMode
             var remove = Place(row, new FlatButton { Name = "removeApp", Style = FlatButton.Kind.Icon, Glyph = "", GlyphFont = Sc.Icons(12),
                 Text = "Remove " + name },
                 rw - 12 - btnW, 8, btnW, 24);
-            remove.Click += delegate { BeginInvoke((MethodInvoker)delegate { RemoveApp(app); }); };
+            remove.Click += delegate { BeginInvoke((MethodInvoker)delegate { RemoveApp(mode, app); }); };
             tips.SetToolTip(remove, "Remove from the list");
 
             foreach (var action in new Control[] { open, close, options, remove })
@@ -739,68 +740,71 @@ namespace TVMode
         }
 
         /// <summary>What happens to this app, in one plain sentence that follows the two switches.</summary>
-        static string Summary(TvApp app, bool canClose)
+        static string Summary(TvApp app, bool canClose, string openProfile, string closeProfile)
         {
             // Kept short so it fits beside the switches; the column headings carry the rest.
-            string openProfile = Modes.Name(Mode.TV);
-            if (!app.OpenInTv) return "Won't open in " + openProfile;
+            if (!app.OpenOnSwitch) return "Won't open in " + openProfile;
             if (!canClose) return "Opens in " + openProfile + " · you close it";
-            if (!app.CloseOnPc) return "Opens in " + openProfile + " · stays open";
-            return "Opens in " + openProfile + " · closes in " + Modes.Name(Mode.PC);
+            if (!app.CloseOnReturn) return "Opens in " + openProfile + " · stays open";
+            return "Opens in " + openProfile + " · closes in " + closeProfile;
         }
 
         void ShowAddMenu(Control anchor)
         {
+            Mode mode = selectedMode;
+            var apps = Settings.AppsFor(mode);
             var menu = new ContextMenuStrip { Renderer = new ThemedMenuRenderer(), Font = Sc.Body(), ImageScalingSize = new Size(Sc.S(18), Sc.S(18)) };
             int added = 0;
             foreach (var preset in AppCatalog.Presets(Sc.S(18)))
             {
-                if (Settings.TvApps.Any(a => a.Key == preset.Path.ToLowerInvariant())) continue;
+                if (apps.Any(a => a.Key == preset.Path.ToLowerInvariant())) continue;
                 var c = preset;
-                var item = new ToolStripMenuItem(c.Name, c.Image, delegate { BeginInvoke((MethodInvoker)delegate { AddApp(c); }); });
+                var item = new ToolStripMenuItem(c.Name, c.Image, delegate { BeginInvoke((MethodInvoker)delegate { AddApp(mode, c); }); });
                 item.Padding = new Padding(Sc.S(2));
                 menu.Items.Add(item);
                 added++;
             }
             if (added > 0) menu.Items.Add(new ToolStripSeparator());
-            var other = new ToolStripMenuItem("Choose another app...", null, delegate { BeginInvoke((MethodInvoker)delegate { PickApp(); }); });
+            var other = new ToolStripMenuItem("Choose another app...", null, delegate { BeginInvoke((MethodInvoker)delegate { PickApp(mode); }); });
             other.Padding = new Padding(Sc.S(2));
             menu.Items.Add(other);
             menu.Closed += delegate { BeginInvoke((MethodInvoker)delegate { menu.Dispose(); }); };
             menu.Show(anchor, new Point(anchor.Width - menu.PreferredSize.Width, anchor.Height + Sc.S(4)));
         }
 
-        void PickApp()
+        void PickApp(Mode mode)
         {
             AppChoice picked = null;
             using (var picker = new AppPicker(UiNative.DpiOf(Handle)))
                 if (picker.ShowDialog(this) == DialogResult.OK) picked = picker.Result;
-            if (picked != null) AddApp(picked);
+            if (picked != null) AddApp(mode, picked);
         }
 
-        void AddApp(AppChoice c)
+        void AddApp(Mode mode, AppChoice c)
         {
-            if (Settings.TvApps.Any(a => a.Key == c.Path.Trim().ToLowerInvariant()))
+            var apps = Settings.AppsFor(mode);
+            if (apps.Any(a => a.Key == c.Path.Trim().ToLowerInvariant()))
             {
                 SetStatus(c.Name + " is already in the list.", false);
                 return;
             }
-            var app = new TvApp { Name = c.Name, Path = c.Path, Args = c.Args ?? "", CloseOnPc = AppLauncher.CanClose(c.Path) };
-            Settings.TvApps.Add(app);
-            if (!SaveQuietly()) { Settings.TvApps.Remove(app); return; }
+            var app = new TvApp { Name = c.Name, Path = c.Path, Args = c.Args ?? "", CloseOnReturn = AppLauncher.CanClose(c.Path) };
+            apps.Add(app);
+            if (!SaveQuietly()) { apps.Remove(app); return; }
             DismissStatus();
-            RebuildAppCard(-1, null);
-            SetStatus(Modes.Name(Mode.TV) + " will open " + c.Name + ".", false);
+            if (mode == selectedMode) RebuildAppCard(-1, null);
+            SetStatus(Modes.Name(mode) + " will open " + c.Name + ".", false);
         }
 
-        void RemoveApp(TvApp app)
+        void RemoveApp(Mode mode, TvApp app)
         {
-            int index = Settings.TvApps.IndexOf(app);
+            var apps = Settings.AppsFor(mode);
+            int index = apps.IndexOf(app);
             if (index < 0) return;
-            Settings.TvApps.RemoveAt(index);
-            if (!SaveQuietly()) { Settings.TvApps.Insert(index, app); return; }
+            apps.RemoveAt(index);
+            if (!SaveQuietly()) { apps.Insert(index, app); return; }
             DismissStatus();
-            RebuildAppCard(Math.Min(index, Settings.TvApps.Count - 1), "openApp");
+            if (mode == selectedMode) RebuildAppCard(Math.Min(index, apps.Count - 1), "openApp");
             SetStatus("Removed " + AppLauncher.NameOf(app) + ".", false);
         }
 
@@ -818,7 +822,7 @@ namespace TVMode
                 return;
             }
             DismissStatus();
-            RebuildAppCard(Settings.TvApps.IndexOf(app), "appOptions");
+            RebuildAppCard(Settings.AppsFor(selectedMode).IndexOf(app), "appOptions");
         }
 
         void RebuildAppCard(int index, string action)
@@ -1185,9 +1189,14 @@ namespace TVMode
 
                 var p = Settings.For(mode);
                 bool audio = !string.IsNullOrEmpty(p.AudioId);
-                var appsToOpen = Settings.TvApps.Where(a => a.OpenInTv).ToList();
-                bool openApps = mode == Mode.TV && launchApps && appsToOpen.Count > 0;
-                bool closeApps = mode == Mode.PC && Settings.TvApps.Any(a => a.CloseOnPc);
+                var appsToOpen = new List<TvApp>();
+                var appsToClose = new List<TvApp>();
+                if (launchApps && Settings.SupportsApps(mode))
+                {
+                    appsToOpen = Settings.AppsFor(mode).Where(a => a.OpenOnSwitch).Select(a => a.Copy()).ToList();
+                    appsToClose = Settings.AppsFor(Settings.OtherAppProfile(mode)).Where(a => a.CloseOnReturn).Select(a => a.Copy()).ToList();
+                }
+                bool hasAppActions = appsToOpen.Count > 0 || appsToClose.Count > 0;
 
                 // Ask "Keep this setup?" on the new screen. Apps wait for the answer: a full-screen app like Steam Big
                 // Picture would cover the question, and there's no point opening apps on a screen with no picture.
@@ -1201,7 +1210,7 @@ namespace TVMode
                             if (pendingConfirmation != question) return;
                             pendingConfirmation = null;
                             SetStatus("Kept " + Modes.Name(mode) + ".", false);
-                            if (openApps) RunAppsInBackground(true);
+                            if (hasAppActions) RunAppsInBackground(p, appsToOpen, appsToClose);
                         },
                         Revert = delegate
                         {
@@ -1215,23 +1224,27 @@ namespace TVMode
 
                 // Screens go blank for a moment during the switch; show the message once they're back.
                 ShowOsdSoon(mode, title, refreshNote ?? (usedLayout ? "Saved layout restored" : ""), question);
-                if (!launchApps) SetOsdLine(1, "App launches skipped", false);
+                if (!launchApps) SetOsdLine(1, "App actions skipped", false);
                 if (audio)
                 {
                     SetOsdLine(0, "Sound: " + p.AudioName + "...", false);
                     SwitchAudioInBackground(p.AudioId, p.AudioName, prefix, true);
                 }
-                if (openApps)
+                if (hasAppActions)
                 {
-                    string names = appsToOpen.Count == 1 ? AppLauncher.NameOf(appsToOpen[0]) : appsToOpen.Count + " apps";
-                    if (question != null) SetOsdLine(1, names + " will open when you keep this", false);
+                    if (question != null)
+                        SetOsdLine(1, "App actions run when you keep this", false);
                     else
                     {
-                        SetOsdLine(1, "Opening " + names + "...", false);
-                        RunAppsInBackground(true);
+                        if (appsToClose.Count > 0) SetOsdLine(1, "Closing apps...", false);
+                        else
+                        {
+                            string names = appsToOpen.Count == 1 ? AppLauncher.NameOf(appsToOpen[0]) : appsToOpen.Count + " apps";
+                            SetOsdLine(1, "Opening " + names + "...", false);
+                        }
+                        RunAppsInBackground(p, appsToOpen, appsToClose);
                     }
                 }
-                else if (closeApps) RunAppsInBackground(false);
             }
             catch (Exception ex)
             {
@@ -1355,41 +1368,34 @@ namespace TVMode
             });
         }
 
-        /// <summary>Opens (TV) or closes (PC) all TV apps at the same time, off the UI thread, then reports on screen.</summary>
-        void RunAppsInBackground(bool open)
+        void RunAppsInBackground(Profile profile, List<TvApp> opening, List<TvApp> closing)
         {
             int version = switchVersion;
-            var apps = Settings.TvApps.Select(a => new TvApp
-            {
-                Name = a.Name, Path = a.Path, Args = a.Args, CloseOnPc = a.CloseOnPc, OpenInTv = a.OpenInTv,
-                WaitForPrimary = a.WaitForPrimary, WaitForAudio = a.WaitForAudio
-            }).ToList();
-            var tvKeys = Settings.Tv.Keys;
-            string audioId = Settings.Tv.AudioId;
+            var screenKeys = profile.Keys;
+            string audioId = profile.AudioId;
             var previous = appWorker;
             var results = new List<AppLauncher.Result>();
             appWorker = new Thread(delegate ()
             {
                 if (previous != null) previous.Join();
-                if (open && version != switchVersion) return;
-                if (open) Thread.Sleep(1200); // let the TV finish switching so the apps open there
-                AppLauncher.RunAll(open, apps, tvKeys, audioId, r =>
+                if (version != switchVersion) return;
+                AppLauncher.RunAll(opening, closing, screenKeys, audioId, r =>
                 {
                     try
                     {
                         BeginInvoke((MethodInvoker)delegate
                         {
-                            if (version == switchVersion) OnAppResult(open, results, r);
+                            if (version == switchVersion) OnAppResult(results, r);
                         });
                     }
                     catch { } // window closed meanwhile
-                }, () => open && version != switchVersion);
+                }, () => version != switchVersion);
             });
             appWorker.IsBackground = true;
             appWorker.Start();
         }
 
-        void OnAppResult(bool open, List<AppLauncher.Result> results, AppLauncher.Result r)
+        void OnAppResult(List<AppLauncher.Result> results, AppLauncher.Result r)
         {
             results.Add(r);
             AppendStatus(r.Message + ".", r.Error);
@@ -1402,9 +1408,15 @@ namespace TVMode
             else if (results.Count == 1)
                 line = r.Message;
             else
-                line = (open ? "Opened " : "Closed ") + results.Count + " apps";
+            {
+                int opened = results.Count(result => result.Opening);
+                int closed = results.Count - opened;
+                if (opened == 0) line = "Closed " + closed + " apps";
+                else if (closed == 0) line = "Opened " + opened + " apps";
+                else line = "Opened " + opened + " · closed " + closed;
+            }
             if (!SetOsdLine(1, line, errors.Count > 0) && r.Error)
-                Osd.ShowMessage(Mode.Unknown, open ? "App not opened" : "App still open", r.Message, true);
+                Osd.ShowMessage(Mode.Unknown, r.Opening ? "App not opened" : "App still open", r.Message, true);
         }
 
         void SetStatus(string text, bool error)
@@ -1932,6 +1944,7 @@ namespace TVMode
     {
         readonly MainForm main;
         HotkeyBox hotkey;
+        Toggle darkMode;
         Label hint, logStatus;
 
         public SettingsDialog(MainForm main, int dpi) : base(dpi)
@@ -1951,14 +1964,17 @@ namespace TVMode
             if (hotkey != null) hotkey.SetRecording(false);
             ClearUi();
             const float w = 460;
-            ClientSize = new Size(Sc.S(w), Sc.S(496));
+            ClientSize = new Size(Sc.S(w), Sc.S(408));
 
+            var tips = new ToolTip();
             Caption(this, "Cycle profiles hotkey", 24, 24, w - 48);
             hotkey = Place(this, new HotkeyBox { Font = Sc.Body(true), Combo = Settings.HotkeyText }, 24, 48, w - 48, 40);
+            hotkey.Disposed += delegate { tips.Dispose(); };
+            tips.SetToolTip(hotkey, "Cycles through profiles from anywhere. Click to change it.");
             hotkey.RecordingChanged += delegate
             {
                 main.SetHotkeyRecording(hotkey.Recording);
-                SetHint(hotkey.Recording ? "Press Ctrl and/or Alt with a key. Esc cancels." : "Cycles through profiles from anywhere. Click to change it.", false);
+                SetHint(hotkey.Recording ? "Press Ctrl and/or Alt with a key. Esc cancels." : "", false);
             };
             hotkey.Recorded += (mods, key) =>
             {
@@ -1969,19 +1985,18 @@ namespace TVMode
                 SetHint("Saved. Press " + Settings.HotkeyText + " to switch.", false);
             };
             hint = AddLabel(this, "", 24, 96, w - 48, 24, Sc.Small(), Theme.Muted);
-            SetHint("Cycles through profiles from anywhere. Click to change it.", false);
 
-            Caption(this, "General", 24, 136, w - 48);
-            var startup = Place(this, new Toggle { Text = "Start with Windows", Font = Sc.Body(), ForeColor = Theme.Fg }, 24, 160, w - 48, 24);
+            Caption(this, "General", 24, 128, w - 48);
+            var startup = Place(this, new Toggle { Text = "Start with Windows", Font = Sc.Body(), ForeColor = Theme.Fg }, 24, 152, w - 48, 24);
             try { startup.SetQuietly(Settings.StartWithWindows); } catch { }
             startup.CheckedChanged += delegate
             {
                 try { Settings.StartWithWindows = startup.Checked; }
                 catch (Exception ex) { SetHint("Couldn't change startup setting: " + ex.Message, true); }
             };
-            AddLabel(this, "Runs quietly in the tray, so the hotkey always works.", 74, 184, w - 98, 24, Sc.Small(), Theme.Muted);
+            tips.SetToolTip(startup, "Runs quietly in the tray, so the hotkey always works.");
 
-            var refresh = Place(this, new Toggle { Text = "Laptop refresh rate follows charger / battery", Font = Sc.Body(), ForeColor = Theme.Fg }, 24, 220, w - 48, 24);
+            var refresh = Place(this, new Toggle { Text = "Laptop refresh rate follows charger / battery", Font = Sc.Body(), ForeColor = Theme.Fg }, 24, 184, w - 48, 24);
             refresh.SetQuietly(Settings.LaptopRefreshFollowsPower);
             refresh.CheckedChanged += delegate
             {
@@ -1995,31 +2010,54 @@ namespace TVMode
                 }
                 catch (Exception ex) { SetHint(ex.Message, true); }
             };
-            AddLabel(this, "Highest rate on the charger, " + DisplayManager.BatteryRefreshHz + "Hz on battery, like G-Helper. Applied after every switch.",
-                74, 244, w - 98, 32, Sc.Small(), Theme.Muted);
+            tips.SetToolTip(refresh, "Uses the highest rate on the charger and " + DisplayManager.BatteryRefreshHz
+                + " Hz on battery. Applied after every profile switch.");
 
-            var confirm = Place(this, new Toggle { Text = "Confirm switches to secondary profiles", Font = Sc.Body(), ForeColor = Theme.Fg }, 24, 288, w - 48, 24);
+            var confirm = Place(this, new Toggle { Text = "Confirm switches to secondary profiles", Font = Sc.Body(), ForeColor = Theme.Fg }, 24, 216, w - 48, 24);
             confirm.SetQuietly(Settings.ConfirmTvSwitch);
             confirm.CheckedChanged += delegate
             {
                 Settings.ConfirmTvSwitch = confirm.Checked;
                 try { Settings.Save(); } catch (Exception ex) { SetHint("Couldn't save settings: " + ex.Message, true); }
             };
-            AddLabel(this, "Select Keep or press Enter within 15 seconds. If the timer runs out, your previous screens come back.",
-                74, 312, w - 98, 48, Sc.Small(), Theme.Muted);
+            tips.SetToolTip(confirm, "Select Keep or press Enter within 15 seconds. If the timer runs out, your previous screens come back.");
 
-            var setup = Place(this, new FlatButton { Text = "Setup wizard", Font = Sc.Body() }, 24, 384, 128, 32);
+            darkMode = Place(this, new Toggle { Text = "Dark mode", Font = Sc.Body(), ForeColor = Theme.Fg }, 24, 248, w - 48, 24);
+            tips.SetToolTip(darkMode, "Switches Display Switcher between dark and light.");
+            darkMode.SetQuietly(Theme.IsDark);
+            darkMode.CheckedChanged += delegate
+            {
+                bool? previous = Settings.DarkMode;
+                Settings.DarkMode = darkMode.Checked;
+                try { Settings.Save(); }
+                catch (Exception ex)
+                {
+                    Settings.DarkMode = previous;
+                    darkMode.SetQuietly(Theme.IsDark);
+                    SetHint("Couldn't save settings: " + ex.Message, true);
+                    return;
+                }
+                BeginInvoke((MethodInvoker)delegate
+                {
+                    Theme.Refresh();
+                    foreach (var form in Application.OpenForms.OfType<ThemedForm>().ToArray())
+                        form.ApplyTheme();
+                    darkMode.Focus();
+                });
+            };
+
+            var setup = Place(this, new FlatButton { Text = "Setup wizard", Font = Sc.Body() }, 24, 296, 128, 32);
             setup.Click += delegate
             {
                 Close();
                 main.BeginInvoke((MethodInvoker)main.OpenSetup);
             };
-            var log = Place(this, new FlatButton { Text = "Open switch log", Font = Sc.Body() }, 164, 384, 132, 32);
+            var log = Place(this, new FlatButton { Text = "Open switch log", Font = Sc.Body() }, 164, 296, 132, 32);
             log.Click += delegate { OpenSwitchLog(); };
-            logStatus = AddLabel(this, "", 24, 424, w - 48, 24, Sc.Small(), Theme.Muted);
+            logStatus = AddLabel(this, "", 24, 336, w - 48, 24, Sc.Small(), Theme.Muted);
             AddLabel(this, "About " + Program.AppName + " · Version " + Application.ProductVersion,
-                24, 448, w - 48, 24, Sc.Small(), Theme.Muted, ContentAlignment.MiddleLeft);
-            var done = Place(this, new FlatButton { Style = FlatButton.Kind.Primary, Text = "Done", Font = Sc.Body(true) }, w - 24 - 96, 384, 96, 32);
+                24, 360, w - 48, 24, Sc.Small(), Theme.Muted, ContentAlignment.MiddleLeft);
+            var done = Place(this, new FlatButton { Style = FlatButton.Kind.Primary, Text = "Done", Font = Sc.Body(true) }, w - 24 - 96, 296, 96, 32);
             done.Click += delegate { Close(); };
             ActiveControl = done;
         }

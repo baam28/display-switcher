@@ -18,10 +18,15 @@ namespace TVMode
     {
         public static bool IsDark { get; private set; }
 
-        static Theme() { RefreshWindowsMode(); }
+        static Theme() { Refresh(); }
 
-        public static void RefreshWindowsMode()
+        public static void Refresh()
         {
+            if (Settings.DarkMode.HasValue)
+            {
+                IsDark = Settings.DarkMode.Value;
+                return;
+            }
             try
             {
                 var value = Registry.GetValue(@"HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize",
@@ -242,8 +247,13 @@ namespace TVMode
 
         void ApplyWindowsTheme()
         {
+            Theme.Refresh();
+            ApplyTheme();
+        }
+
+        internal void ApplyTheme()
+        {
             if (IsDisposed) return;
-            Theme.RefreshWindowsMode();
             if (darkTheme == Theme.IsDark) return;
             darkTheme = Theme.IsDark;
             BackColor = Theme.Bg;

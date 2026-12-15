@@ -64,15 +64,17 @@ Desktop shortcuts send the switch to the running tray app, or start it in the tr
 
 Closing the window or pressing **Esc** keeps the app available in the tray. Right-click the tray icon and select **Exit** to quit. Enable **Start with Windows** in Settings to keep the hotkey available after signing in.
 
-## Launch apps in Profile 2
+Use **Settings → Dark mode** to switch between dark and light. Display Switcher follows the Windows app theme until you use the switch.
 
-1. Select Profile 2 and open its **Apps** tab. Click **Add app**, then choose an installed preset such as **Steam Big Picture**, or select **Choose another app…** to search the Start menu or browse for an executable.
+## Launch apps in Profile 1 or Profile 2
+
+1. Select the profile that should open the app and go to its **Apps** tab. Click **Add app**, then choose an installed preset such as **Steam Big Picture**, or select **Choose another app…** to search the Start menu or browse for an executable.
 2. Each app has two switches. The line under its name shows its settings, such as *Opens in Profile 2 · closes in Profile 1*.
    - Turn off **Open on switch** to keep an app in the list without opening it automatically.
-   - Enable **Close on return** to ask Display Switcher to close the instances it started when you switch back. This gives supported desktop apps a chance to prompt you to save. The switch is disabled for Store apps and web links.
-3. Use the pencil button to open **Start options**. Supported desktop apps can take arguments such as `--fullscreen`. Any listed app can wait for a Profile 2 screen to become the main display, for the selected sound output to become the Windows default, or for both. If a selected check is still pending after 12 seconds, the app is skipped and the switch status explains why. The audio check is inactive when Profile 2 sound is set to **Don't change**.
+   - Enable **Close on return** to ask Display Switcher to close the instances it started when you switch to the other profile. This gives supported desktop apps a chance to prompt you to save. The switch is disabled for Store apps and web links.
+3. Use the pencil button to open **Start options**. Supported desktop apps can take arguments such as `--fullscreen`. Any listed app can wait for a screen in its profile to become the main display, for the selected sound output to become the Windows default, or for both. If a selected check is still pending after 12 seconds, the app is skipped and the switch status explains why. The audio check is inactive when the profile's sound output is set to **Don't change**.
 
-With **Close on return** enabled for Steam Big Picture, returning to Profile 1 exits Big Picture. If Display Switcher started Steam, it asks Steam to shut down as well.
+With **Close on return** enabled for Steam Big Picture, switching to the other profile exits Big Picture. If Display Switcher started Steam, it asks Steam to shut down as well.
 
 ## Troubleshooting
 
