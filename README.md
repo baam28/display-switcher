@@ -6,7 +6,7 @@ Display Switcher is a portable Windows utility for saving and switching display 
 
 - Start with two profiles and add more as needed. Each profile can save its own screens, display layout, sound output, and direct hotkey.
 - Arrange monitors with snap guides and pixel rulers, then check their alignment with a live ruler across active screens.
-- Switch from the app, the system tray, a keyboard shortcut, or the command line. Profile 2 can also launch apps such as Steam Big Picture.
+- Switch from the app, the system tray, a keyboard shortcut, or the command line. Profiles 1 and 2 can also launch apps such as Steam Big Picture.
 
 Run `DisplaySwitcher.exe` on the Windows 10 or 11 PC connected to your displays. Keep it in a permanent folder if you use desktop shortcuts or start it with Windows.
 
