@@ -74,8 +74,6 @@ namespace TVMode
         }
 
         // Icon glyphs (same code points in both icon fonts)
-        public const string GlyphPc = "";        // laptop
-        public const string GlyphTv = "";        // TV
         public const string GlyphMonitor = "\uE7FB";
         public const string GlyphSettings = "";
         public const string GlyphRefresh = "";
@@ -84,17 +82,6 @@ namespace TVMode
         public const string GlyphHeadphones = "\uE7F6";
         public const string GlyphDown = "\uE70D";
         public const string GlyphClose = "\uE711";
-
-        public static string ScreenGlyph(string connection)
-        {
-            switch (connection)
-            {
-                case "Built-in":
-                case "LVDS": return GlyphPc;
-                case "HDMI": return GlyphTv;
-                default: return GlyphMonitor;
-            }
-        }
 
         public static GraphicsPath RoundRect(RectangleF r, float radius)
         {
@@ -1061,8 +1048,8 @@ namespace TVMode
         static string OutputGlyph(AudioOutputKind kind, string name)
         {
             if (kind == AudioOutputKind.Headphones) return Theme.GlyphHeadphones;
-            if (kind == AudioOutputKind.Display) return Theme.GlyphTv;
-            if (name.IndexOf("HDMI", StringComparison.OrdinalIgnoreCase) >= 0) return Theme.GlyphTv;
+            if (kind == AudioOutputKind.Display) return Theme.GlyphMonitor;
+            if (name.IndexOf("HDMI", StringComparison.OrdinalIgnoreCase) >= 0) return Theme.GlyphMonitor;
             if (name.IndexOf("headphone", StringComparison.OrdinalIgnoreCase) >= 0 ||
                 name.IndexOf("headset", StringComparison.OrdinalIgnoreCase) >= 0) return Theme.GlyphHeadphones;
             return Theme.GlyphSpeaker;

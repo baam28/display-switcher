@@ -1038,7 +1038,7 @@ namespace TVMode
             Query(Native.QDC_ONLY_ACTIVE_PATHS, out paths, out modes);
 
             var byHw = BuildTargets(paths).ToDictionary(t => t.HwKey);
-            var layout = new SavedLayout();
+            var layout = new SavedLayout { SurroundEnabled = NvidiaSurround.IsEnabled() };
             layout.Modes.AddRange(modes);
             var summary = new List<string>();
             foreach (var p in paths)
@@ -1076,6 +1076,7 @@ namespace TVMode
         /// <summary>Map saved display paths to current adapters, optionally requiring the exact source positions.</summary>
         public static bool ApplyLayout(SavedLayout layout, bool save = true, bool exact = false)
         {
+            if (layout.SurroundEnabled.HasValue) NvidiaSurround.EnsureEnabled(layout.SurroundEnabled.Value);
             Native.DISPLAYCONFIG_PATH_INFO[] all;
             Native.DISPLAYCONFIG_MODE_INFO[] current;
             Query(Native.QDC_ALL_PATHS, out all, out current);
@@ -1145,6 +1146,7 @@ namespace TVMode
         public List<string> PathKeys = new List<string>(); // DisplayTarget.Key of each path's screen
         public List<Native.DISPLAYCONFIG_MODE_INFO> Modes = new List<Native.DISPLAYCONFIG_MODE_INFO>();
         public string Summary = "";
+        public bool? SurroundEnabled;
 
         public HashSet<string> Keys { get { return new HashSet<string>(PathKeys); } }
         public bool HasIndependentSources
@@ -1173,7 +1175,7 @@ namespace TVMode
             var original = ScreenBounds();
             var applied = DisplayArrangement.Fit(positions, original);
             if (applied == null) return null;
-            var copy = new SavedLayout { Paths = Paths, PathKeys = PathKeys, Modes = Modes.ToList(), Summary = Summary };
+            var copy = new SavedLayout { Paths = Paths, PathKeys = PathKeys, Modes = Modes.ToList(), Summary = Summary, SurroundEnabled = SurroundEnabled };
             for (int i = 0; i < Paths.Count; i++)
             {
                 uint index = Paths[i].sourceInfo.modeInfoIdx;
@@ -1190,6 +1192,7 @@ namespace TVMode
         {
             get
             {
+                if (SurroundEnabled == true) return "NVIDIA Surround layout saved";
                 if (Paths.Count > 1) return "✓ Saved: " + Paths.Count + " screens";
                 string timing = Paths.Count == 1 ? DescribeTiming(Paths[0]) : "";
                 return timing.Length > 0 ? "✓ Saved: " + timing : "✓ Saved";
@@ -1235,6 +1238,11 @@ namespace TVMode
         public uint HotkeyKey;        // 0 = no direct shortcut
 
         public HashSet<string> Keys { get { return new HashSet<string>(Screens.Select(s => s.Key)); } }
+
+        public bool ChangesSurround(bool? current)
+        {
+            return current.HasValue && Layout != null && Layout.SurroundEnabled.HasValue && Layout.SurroundEnabled != current;
+        }
     }
 
     static class Settings
@@ -1354,20 +1362,20 @@ namespace TVMode
             }
         }
 
-        static bool ReadAdditionalProfile(string key, string value)
+        static bool ReadProfileField(string key, string value)
         {
             if (!key.StartsWith("Profile", StringComparison.Ordinal)) return false;
             int dot = key.IndexOf('.');
             int number;
-            if (dot <= 7 || !int.TryParse(key.Substring(7, dot - 7), out number) || number <= 2) return false;
+            if (dot <= 7 || !int.TryParse(key.Substring(7, dot - 7), out number) || number < 1) return false;
             string field = key.Substring(dot + 1);
-            if (field != "Exists" && field != "Name" && field != "Screen" && field != "Position" && field != "AudioId" && field != "AudioName"
-                && field != "LayoutPath" && field != "LayoutMode" && field != "LayoutSummary"
+            if (field != "Exists" && field != "Name" && field != "Monitor" && field != "Screen" && field != "Position" && field != "AudioId" && field != "AudioName"
+                && field != "LayoutPath" && field != "LayoutMode" && field != "LayoutSummary" && field != "LayoutSurround"
                 && field != "HotkeyMods" && field != "HotkeyKey")
                 return false;
             var mode = (Mode)number;
-            Profile profile;
-            if (!additionalProfiles.TryGetValue(mode, out profile))
+            Profile profile = FindProfile(mode);
+            if (profile == null)
             {
                 profile = new Profile();
                 additionalProfiles.Add(mode, profile);
@@ -1375,7 +1383,8 @@ namespace TVMode
             switch (field)
             {
                 case "Name": profile.CustomName = ReadProfileName(value); break;
-                case "Screen": profile.Screens.Add(ParseScreen(value)); break;
+                case "Screen":
+                case "Monitor": profile.Screens.Add(ParseScreen(value)); break;
                 case "Position": ReadPosition(profile, value); break;
                 case "AudioId": profile.AudioId = value.Trim(); break;
                 case "AudioName": profile.AudioName = value.Trim(); break;
@@ -1383,6 +1392,7 @@ namespace TVMode
                 case "HotkeyKey": uint.TryParse(value, out profile.HotkeyKey); break;
                 case "LayoutPath":
                 case "LayoutMode":
+                case "LayoutSurround":
                 case "LayoutSummary": ReadLayoutLine(profile, field.Substring(6), value); break;
             }
             return true;
@@ -1394,7 +1404,7 @@ namespace TVMode
             if (value == "PC") return Mode.PC;
             if (value == "TV") return Mode.TV;
             int number;
-            return int.TryParse(value, out number) && number > 2 ? (Mode)number : Mode.Unknown;
+            return int.TryParse(value, out number) && number > 0 ? (Mode)number : Mode.Unknown;
         }
 
         static ScreenRef ParseScreen(string v)
@@ -1450,6 +1460,7 @@ namespace TVMode
                 }
                 else if (kind == "Mode") LayoutOf(p).Modes.Add(Native.FromBase64<Native.DISPLAYCONFIG_MODE_INFO>(v));
                 else if (kind == "Summary") LayoutOf(p).Summary = v;
+                else if (kind == "Surround" && (v == "0" || v == "1")) LayoutOf(p).SurroundEnabled = v == "1";
             }
             catch { p.Layout = null; }
         }
@@ -1461,6 +1472,8 @@ namespace TVMode
                 lines.Add(prefix + "LayoutPath=" + Native.ToBase64(p.Layout.Paths[i]) + "\t" + p.Layout.PathKeys[i]);
             foreach (var m in p.Layout.Modes) lines.Add(prefix + "LayoutMode=" + Native.ToBase64(m));
             lines.Add(prefix + "LayoutSummary=" + p.Layout.Summary);
+            if (p.Layout.SurroundEnabled.HasValue)
+                lines.Add(prefix + "LayoutSurround=" + (p.Layout.SurroundEnabled.Value ? "1" : "0"));
         }
 
         public static void Load()
@@ -1483,31 +1496,16 @@ namespace TVMode
                         if (i <= 0) continue;
                         string k = line.Substring(0, i).Trim(), v = line.Substring(i + 1);
                         uint u;
-                        if (k.StartsWith("PcLayout")) { ReadLayoutLine(Pc, k.Substring(8), v); continue; }
-                        if (k.StartsWith("TvLayout")) { ReadLayoutLine(Tv, k.Substring(8), v); continue; }
-                        if (ReadAdditionalProfile(k, v)) continue;
+                        if (ReadProfileField(k, v)) { hasProfiles = true; continue; }
                         switch (k)
                         {
-                            case "PcScreen": Pc.Screens.Add(ParseScreen(v)); hasProfiles = true; break;
-                            case "TvScreen": Tv.Screens.Add(ParseScreen(v)); hasProfiles = true; break;
-                            case "PcPosition": ReadPosition(Pc, v); break;
-                            case "TvPosition": ReadPosition(Tv, v); break;
                             case "Profiles": hasProfiles = true; break;
-                            case "PcProfileName": Pc.CustomName = ReadProfileName(v); break;
-                            case "TvProfileName": Tv.CustomName = ReadProfileName(v); break;
                             case "SetupPending": SetupPending = v.Trim() == "1"; break;
-                            case "PcAudioId": Pc.AudioId = v.Trim(); break;
-                            case "PcAudioName": Pc.AudioName = v.Trim(); break;
-                            case "TvAudioId": Tv.AudioId = v.Trim(); break;
-                            case "TvAudioName": Tv.AudioName = v.Trim(); break;
-                            case "PcHotkeyMods": uint.TryParse(v, out Pc.HotkeyMods); break;
-                            case "PcHotkeyKey": uint.TryParse(v, out Pc.HotkeyKey); break;
-                            case "TvHotkeyMods": uint.TryParse(v, out Tv.HotkeyMods); break;
-                            case "TvHotkeyKey": uint.TryParse(v, out Tv.HotkeyKey); break;
                             case "HotkeyMods": if (uint.TryParse(v, out u)) HotkeyMods = u; break;
                             case "HotkeyKey": if (uint.TryParse(v, out u) && u != 0) HotkeyKey = u; break;
                             case "LaptopRefreshFollowsPower": LaptopRefreshFollowsPower = v.Trim() != "0"; break;
-                            case "ConfirmTvSwitch": ConfirmTvSwitch = v.Trim() != "0"; break;
+                            case "ConfirmTvSwitch":
+                            case "ConfirmSecondarySwitch": ConfirmTvSwitch = v.Trim() != "0"; break;
                             case "DarkMode":
                                 DarkMode = v.Trim() == "1" ? true : v.Trim() == "0" ? false : (bool?)null;
                                 break;
@@ -1516,13 +1514,17 @@ namespace TVMode
                             case "TvAppName": TvAppName = v.Trim(); break;
                             case "LastMode": LastMode = ParseLastMode(v); break;
                             case "TvAppClose": TvAppClose = v.Trim() != "0"; break;
-                            case "TvApps": hasAppList = true; break;
+                            case "TvApps":
+                            case "ProfileApps": hasAppList = true; break;
                             case "PcApp":
                             case "TvApp":
+                            case "Profile1.App":
+                            case "Profile2.App":
                                 {
+                                    bool firstProfile = k == "PcApp" || k == "Profile1.App";
                                     var p = v.Split('\t');
                                     if (p.Length >= 2 && p[1].Trim() != "")
-                                        (k == "PcApp" ? pcApps : tvApps).Add(new TvApp
+                                        (firstProfile ? pcApps : tvApps).Add(new TvApp
                                         {
                                             Name = p[0].Trim(), Path = p[1].Trim(), Args = p.Length > 2 ? p[2].Trim() : "",
                                             CloseOnReturn = p.Length <= 3 || p[3].Trim() != "0",
@@ -1530,11 +1532,20 @@ namespace TVMode
                                             WaitForAudio = p.Length > 5 && p[5].Trim() == "1",
                                             OpenOnSwitch = p.Length <= 6 || p[6].Trim() != "0"
                                         });
-                                    if (k == "TvApp") hasAppList = true;
+                                    if (!firstProfile) hasAppList = true;
                                     break;
                                 }
                             case "TvKey": legacyTvKey = v.Trim(); break;     // old format
                             case "TvName": legacyTvName = v.Trim(); break;   // old format
+                            default:
+                                if (k.StartsWith("Pc", StringComparison.Ordinal) || k.StartsWith("Tv", StringComparison.Ordinal))
+                                {
+                                    string field = k.Substring(2);
+                                    if (field == "Screen") hasProfiles = true;
+                                    if (field == "ProfileName") field = "Name";
+                                    ReadProfileField((k[0] == 'P' ? "Profile1." : "Profile2.") + field, v);
+                                }
+                                break;
                         }
                     }
                 }
@@ -1576,41 +1587,27 @@ namespace TVMode
             Directory.CreateDirectory(Dir);
             var lines = new List<string> { "Profiles=1" };
             lines.Add("SetupPending=" + (SetupPending ? "1" : "0"));
-            foreach (var s in Pc.Screens) lines.Add("PcScreen=" + s.Key + "\t" + s.Name);
-            foreach (var s in Tv.Screens) lines.Add("TvScreen=" + s.Key + "\t" + s.Name);
-            if (Pc.CustomName.Length > 0) lines.Add("PcProfileName=" + Pc.CustomName);
-            if (Tv.CustomName.Length > 0) lines.Add("TvProfileName=" + Tv.CustomName);
-            lines.Add("PcAudioId=" + Pc.AudioId);
-            lines.Add("PcAudioName=" + Pc.AudioName);
-            lines.Add("TvAudioId=" + Tv.AudioId);
-            lines.Add("TvAudioName=" + Tv.AudioName);
             lines.Add("HotkeyMods=" + HotkeyMods);
             lines.Add("HotkeyKey=" + HotkeyKey);
             lines.Add("LaptopRefreshFollowsPower=" + (LaptopRefreshFollowsPower ? "1" : "0"));
-            lines.Add("ConfirmTvSwitch=" + (ConfirmTvSwitch ? "1" : "0"));
+            lines.Add("ConfirmSecondarySwitch=" + (ConfirmTvSwitch ? "1" : "0"));
             if (DarkMode.HasValue) lines.Add("DarkMode=" + (DarkMode.Value ? "1" : "0"));
             lines.Add(LastModeLine());
-            lines.Add("TvApps=1"); // marks the list format, so an empty list stays empty
-            WriteApps(lines, "PcApp", pcApps);
-            WriteApps(lines, "TvApp", tvApps);
-            WriteLayout(lines, "Pc", Pc);
-            WriteLayout(lines, "Tv", Tv);
-            WritePositions(lines, "Pc", Pc);
-            WritePositions(lines, "Tv", Tv);
-            WriteProfileHotkey(lines, "Pc", Pc);
-            WriteProfileHotkey(lines, "Tv", Tv);
-            foreach (var entry in additionalProfiles)
+            lines.Add("ProfileApps=1"); // marks the list format, so an empty list stays empty
+            foreach (var mode in ProfileModes)
             {
-                string prefix = "Profile" + (int)entry.Key + ".";
+                var profile = For(mode);
+                string prefix = "Profile" + (int)mode + ".";
                 lines.Add(prefix + "Exists=1");
-                if (entry.Value.CustomName.Length > 0) lines.Add(prefix + "Name=" + entry.Value.CustomName);
-                foreach (var screen in entry.Value.Screens)
-                    lines.Add(prefix + "Screen=" + screen.Key + "\t" + screen.Name);
-                lines.Add(prefix + "AudioId=" + entry.Value.AudioId);
-                lines.Add(prefix + "AudioName=" + entry.Value.AudioName);
-                WriteProfileHotkey(lines, prefix, entry.Value);
-                WriteLayout(lines, prefix, entry.Value);
-                WritePositions(lines, prefix, entry.Value);
+                if (profile.CustomName.Length > 0) lines.Add(prefix + "Name=" + profile.CustomName);
+                foreach (var screen in profile.Screens)
+                    lines.Add(prefix + "Monitor=" + screen.Key + "\t" + screen.Name);
+                lines.Add(prefix + "AudioId=" + profile.AudioId);
+                lines.Add(prefix + "AudioName=" + profile.AudioName);
+                WriteProfileHotkey(lines, prefix, profile);
+                WriteLayout(lines, prefix, profile);
+                WritePositions(lines, prefix, profile);
+                if (SupportsApps(mode)) WriteApps(lines, prefix + "App", AppsFor(mode));
             }
             WriteLocked(() => WriteSettings(lines));
         }
@@ -1637,8 +1634,7 @@ namespace TVMode
 
         static string LastModeLine()
         {
-            return "LastMode=" + (LastMode == Mode.TV ? "TV" : LastMode == Mode.PC ? "PC"
-                : LastMode == Mode.Unknown ? "" : ((int)LastMode).ToString());
+            return "LastMode=" + (LastMode == Mode.Unknown ? "" : ((int)LastMode).ToString());
         }
 
         static void WriteSettings(IEnumerable<string> lines)
@@ -1723,16 +1719,57 @@ namespace TVMode
 
         static bool SwitchScreens(Mode mode, out string arrangementNote)
         {
-            arrangementNote = null;
             var profile = Settings.For(mode);
             var keys = profile.Keys;
             if (keys.Count == 0)
                 throw new Exception(Name(mode) + " has no screens yet. Tick at least one screen in it.");
 
+            bool? surround = profile.Layout == null ? null : profile.Layout.SurroundEnabled;
+            var previousLayout = surround.HasValue && profile.ChangesSurround(NvidiaSurround.IsEnabled())
+                ? DisplayManager.CaptureLayout() : null;
+            try
+            {
+                if (surround.HasValue) NvidiaSurround.EnsureEnabled(surround.Value);
+                bool usedLayout = ApplyProfileScreens(mode, profile, keys, previousLayout != null, out arrangementNote);
+                if (surround.HasValue)
+                {
+                    bool? appliedSurround = NvidiaSurround.IsEnabled();
+                    if ((appliedSurround.HasValue || surround.Value) && appliedSurround != surround)
+                        throw new InvalidOperationException("Windows didn't keep the requested NVIDIA Surround state.");
+                }
+                return usedLayout;
+            }
+            catch
+            {
+                if (previousLayout != null)
+                {
+                    try
+                    {
+                        if (!DisplayManager.ApplyLayout(previousLayout))
+                            SwitchLog.Write("Couldn't restore the layout from before the NVIDIA Surround switch.");
+                    }
+                    catch (Exception ex) { SwitchLog.Write("Couldn't restore the layout from before the NVIDIA Surround switch: " + ex.Message); }
+                }
+                throw;
+            }
+        }
+
+        static bool ApplyProfileScreens(Mode mode, Profile profile, HashSet<string> keys, bool surroundChanged, out string arrangementNote)
+        {
+            arrangementNote = null;
             var displays = DisplayManager.GetDisplays();
             var connected = new HashSet<string>(displays.Where(d => keys.Contains(d.Key)).Select(d => d.Key));
+            // The driver can report the new Surround state before Windows publishes its display paths.
+            for (int attempt = 0; surroundChanged && connected.Count < keys.Count && attempt < 12; attempt++)
+            {
+                Thread.Sleep(150);
+                displays = DisplayManager.GetDisplays();
+                connected = new HashSet<string>(displays.Where(d => keys.Contains(d.Key)).Select(d => d.Key));
+            }
             if (connected.Count == 0)
                 throw new Exception("None of the screens in " + Name(mode) + " are connected. Check that they are plugged in and turned on.");
+            if ((surroundChanged || (profile.Layout != null && profile.Layout.SurroundEnabled == true)) && !connected.SetEquals(keys))
+                throw new InvalidOperationException("Some screens in the saved profile are unavailable after switching NVIDIA Surround. Check the connections or recapture the layout.");
 
             bool arranged = profile.Positions.Count > 1 && keys.SetEquals(profile.Positions.Keys);
             bool canArrange = arranged && connected.SetEquals(keys);
@@ -1770,13 +1807,15 @@ namespace TVMode
         }
 
         /// <summary>Which profile matches the screens that are on right now.</summary>
-        public static Mode Current(List<DisplayTarget> displays)
+        public static Mode Current(List<DisplayTarget> displays, bool? surround)
         {
             var on = new HashSet<string>(displays.Where(d => d.Active).Select(d => d.Key));
             var matches = new List<Mode>();
             foreach (var m in Settings.ProfileModes)
             {
-                var keys = Settings.For(m).Keys;
+                var profile = Settings.For(m);
+                if (profile.ChangesSurround(surround)) continue;
+                var keys = profile.Keys;
                 var expected = new HashSet<string>(displays.Where(d => keys.Contains(d.Key)).Select(d => d.Key));
                 if (expected.Count > 0 && expected.SetEquals(on)) matches.Add(m);
             }
@@ -1788,11 +1827,16 @@ namespace TVMode
 
         public static Mode Next(List<DisplayTarget> displays)
         {
-            Mode current = Current(displays);
+            bool? surround = NvidiaSurround.IsEnabled();
+            Mode current = Current(displays, surround);
             if (!Settings.HasAdditionalProfiles) return current == Mode.TV ? Mode.PC : Mode.TV;
 
             var connected = new HashSet<string>(displays.Select(d => d.Key));
-            var available = Settings.ProfileModes.Where(mode => Settings.For(mode).Keys.Overlaps(connected)).ToList();
+            var available = Settings.ProfileModes.Where(mode =>
+            {
+                var profile = Settings.For(mode);
+                return profile.Keys.Overlaps(connected) || profile.ChangesSurround(surround);
+            }).ToList();
             Mode next = available.FirstOrDefault(mode => (int)mode > (int)(current == Mode.Unknown ? Mode.PC : current));
             if (next != Mode.Unknown) return next;
             if (available.Count > 0) return available[0];

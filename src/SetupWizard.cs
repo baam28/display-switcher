@@ -88,7 +88,7 @@ namespace TVMode
                     list.SetRows(displays.Select((d, i) => new CheckList.Row
                     {
                         Key = d.Key, Text = (i + 1) + ". " + d.DisplayName, Checked = selected.Contains(d.Key),
-                        Glyph = Theme.ScreenGlyph(d.Connection), Active = d.Active
+                        Glyph = Theme.GlyphMonitor, Active = d.Active
                     }));
                     list.RowToggled += row => { if (row.Checked) selected.Add(row.Key); else selected.Remove(row.Key); };
                     Button("Identify", 24, 224, 92, Identify);

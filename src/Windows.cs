@@ -1604,13 +1604,6 @@ namespace TVMode
             return i > 0 ? displayName.Substring(0, i) : displayName;
         }
 
-        static string ScreenConnection(string name)
-        {
-            int suffix = name.LastIndexOf("  (", StringComparison.Ordinal);
-            return suffix >= 0 && name.EndsWith(")", StringComparison.Ordinal)
-                ? name.Substring(suffix + 3, name.Length - suffix - 4) : "";
-        }
-
         void OnAudioChanged(ProfileUi ui)
         {
             var item = ui.Audio.SelectedEntry;
@@ -1650,7 +1643,7 @@ namespace TVMode
                 rows.Add(new CheckList.Row
                 {
                     Key = d.Key, SaveName = d.DisplayName, Text = ShortName(d.DisplayName) + "  ·  " + d.Connection,
-                    Checked = keys.Contains(d.Key), Glyph = Theme.ScreenGlyph(d.Connection), Active = d.Active
+                    Checked = keys.Contains(d.Key), Glyph = Theme.GlyphMonitor, Active = d.Active
                 });
             // Screens saved in the profile but not plugged in right now (e.g. the TV while it's off).
             foreach (var s in p.Screens)
@@ -1659,7 +1652,7 @@ namespace TVMode
                 rows.Add(new CheckList.Row
                 {
                     Key = s.Key, SaveName = s.Name, Text = ShortName(s.Name), Checked = true, Dim = true,
-                    Glyph = Theme.ScreenGlyph(ScreenConnection(s.Name)), Detail = "NOT CONNECTED"
+                    Glyph = Theme.GlyphMonitor, Detail = "NOT CONNECTED"
                 });
             }
             ui.Screens.SetRows(rows);
@@ -1699,7 +1692,8 @@ namespace TVMode
         void UpdateModeIndicators()
         {
             if (editor == null) return;
-            currentMode = displays == null ? Mode.Unknown : Modes.Current(displays);
+            bool? surround = NvidiaSurround.IsEnabled();
+            currentMode = displays == null ? Mode.Unknown : Modes.Current(displays, surround);
             var connected = displays == null ? null : new HashSet<string>(displays.Select(display => display.Key));
             foreach (var tab in tabs)
             {
@@ -1709,6 +1703,7 @@ namespace TVMode
                 button.Active = tab.Mode == currentMode;
                 if (button.Active) button.Subtitle = "Active";
                 else if (profile.Screens.Count == 0) button.Subtitle = "No screens selected";
+                else if (profile.ChangesSurround(surround)) button.Subtitle = profile.Layout.SurroundEnabled.Value ? "Enables NVIDIA Surround" : "Disables NVIDIA Surround";
                 else if (connected != null && !profile.Keys.Overlaps(connected)) button.Subtitle = "Displays disconnected";
                 else button.Subtitle = profile.Screens.Count + (profile.Screens.Count == 1 ? " screen" : " screens");
                 string profileShortcut = Settings.FormatHotkey(profile.HotkeyMods, profile.HotkeyKey);
@@ -1720,12 +1715,14 @@ namespace TVMode
             var selected = Settings.For(selectedMode);
             int total = selected.Screens.Count;
             int available = connected == null ? 0 : selected.Keys.Count(connected.Contains);
+            bool changesSurround = selected.ChangesSurround(surround);
             editor.State.Text = total == 0 ? "Choose the screens this profile should turn on."
+                : changesSurround ? "Screen availability updates after NVIDIA Surround switches."
                 : connected == null ? "Display availability is unknown. Use Refresh to try again."
                 : available == 0 ? "Connect a screen in this profile to switch."
                 : available == total ? (available == 1 ? "1 screen connected" : available + " screens connected")
                 : available + " of " + total + " screens connected";
-            editor.Apply.Enabled = total > 0 && (connected == null || available > 0);
+            editor.Apply.Enabled = total > 0 && (connected == null || available > 0 || changesSurround);
             editor.Apply.Text = selectedMode == currentMode ? "Reapply profile" : "Switch to this profile";
             if (editor.Wizard != null) editor.Wizard.Visible = total == 0;
             string shortcut = Settings.FormatHotkey(selected.HotkeyMods, selected.HotkeyKey);
@@ -2479,7 +2476,7 @@ namespace TVMode
             Color accent = error ? Theme.Danger : Theme.Accent;
             Controls.Add(new Panel { Left = 0, Top = 0, Width = Width, Height = sc.S(4), BackColor = accent });
 
-            string glyph = error ? Theme.GlyphWarning : mode == Mode.Unknown ? Theme.GlyphRefresh : Theme.GlyphTv;
+            string glyph = error ? Theme.GlyphWarning : mode == Mode.Unknown ? Theme.GlyphRefresh : Theme.GlyphMonitor;
             Controls.Add(new Label
             {
                 Text = glyph, Left = 0, Top = sc.S(22), Width = Width, Height = sc.S(48), TextAlign = ContentAlignment.MiddleCenter,

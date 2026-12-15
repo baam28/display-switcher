@@ -28,6 +28,12 @@ Connect and turn on the displays you want to use. On a fresh setup, the wizard o
 2. Choose a sound output for each profile, or select **Don't change** to keep the current Windows output.
 3. Arrange the displays in **Windows Settings → System → Display**, select the profile in Display Switcher, and click **Capture current layout**. Saved layouts include the active screens, resolution, refresh rate, rotation, arrangement, and the main display. Select **Forget** to use the layout Windows remembers for that set of screens. Windows manages scaling and HDR separately.
 
+### NVIDIA Surround
+
+Configure your Surround group in NVIDIA's display settings. With Surround enabled, select your gaming profile in Display Switcher and click **Capture current layout**. Disable Surround in NVIDIA's settings, arrange your extended desktop, and capture that layout in a separate profile. Switching between the two profiles restores the captured Surround state before applying the display layout.
+
+This uses the Surround group already configured in the NVIDIA driver. If the driver refuses the switch, use NVIDIA's display settings to enable or disable Surround.
+
 ### Arrange multiple screens
 
 Select at least two screens in a profile and click **Arrange screens**. Drag the numbered screens to match your desk setup. Nearby edges and centers snap into alignment, and each screen needs to share an edge with another screen. Use **Align in a row** to place them side by side. With the arrangement focused, press **Space** to select the next screen, then use the arrow keys to move it. Hold **Shift** for smaller adjustments.
